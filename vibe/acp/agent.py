@@ -3612,6 +3612,21 @@ _INITIAL_CONFIG_METHODS = frozenset({
     "session/resume",
     "session/fork",
 })
+_ACP_V2_PROTOCOL_VERSION = 2
+_V2_SESSION_CREATE_METHODS = frozenset({
+    "session/new",
+    "session/resume",
+    "session/fork",
+})
+
+
+def _require_non_empty_type_field(entry: Any, label: str) -> str:
+    if not isinstance(entry, Mapping):
+        raise InvalidRequestError(f"{label} must be an object")
+    entry_type = entry.get("type")
+    if not isinstance(entry_type, str) or not entry_type:
+        raise InvalidRequestError(f"{label} requires a non-empty string 'type'")
+    return entry_type
 
 
 def _validate_raw_initial_config_options(method: str, params: Any) -> None:
@@ -3631,6 +3646,50 @@ def _validate_raw_initial_config_options(method: str, params: Any) -> None:
             )
 
 
+def _validate_v2_config_entry(entry: Any, label: str) -> None:
+    entry_type = _require_non_empty_type_field(entry, label)
+    if entry_type == "boolean" and not isinstance(entry.get("value"), bool):
+        raise InvalidRequestError("Boolean configOption requires a boolean value")
+    if entry_type == "id" and not isinstance(entry.get("value"), str):
+        raise InvalidRequestError("ID configOption requires a string value")
+
+
+def _validate_v2_session_create_params(params: Mapping[str, Any]) -> None:
+    raw_options = params.get("configOptions")
+    if isinstance(raw_options, list):
+        for entry in raw_options:
+            _validate_v2_config_entry(entry, "configOptions entry")
+    raw_servers = params.get("mcpServers")
+    if isinstance(raw_servers, list):
+        for server in raw_servers:
+            _require_non_empty_type_field(server, "mcpServers entry")
+    raw_system_prompt = params.get("systemPrompt")
+    if isinstance(raw_system_prompt, Mapping) and isinstance(
+        raw_content := raw_system_prompt.get("content"), list
+    ):
+        for block in raw_content:
+            _require_non_empty_type_field(block, "systemPrompt content block")
+
+
+def _validate_v2_raw_params(method: str, params: Any) -> None:
+    if not isinstance(params, Mapping):
+        return
+    if method in _V2_SESSION_CREATE_METHODS:
+        _validate_v2_session_create_params(params)
+    if (
+        method == "session/resume"
+        and (raw_replay := params.get("replayFrom")) is not None
+    ):
+        _require_non_empty_type_field(raw_replay, "replayFrom")
+    if method == "session/set_config_option":
+        _validate_v2_config_entry(params, "session/set_config_option params")
+    if method == "session/prompt" and isinstance(
+        raw_prompt := params.get("prompt"), list
+    ):
+        for block in raw_prompt:
+            _require_non_empty_type_field(block, "prompt content block")
+
+
 class _ValidatingAgentProtocolRouter(AgentProtocolRouter):
     @override
     def _connect(
@@ -3646,6 +3705,7 @@ class _ValidatingAgentProtocolRouter(AgentProtocolRouter):
         )
         raw_conn = getattr(protocol_conn, "_connection", None)
         inner_handler = getattr(raw_conn, "_handler", None)
+        inner_execute_request = getattr(raw_conn, "_execute_request", None)
         if raw_conn is not None and callable(inner_handler):
             typed_handler = cast(
                 Callable[[str, Any | None, bool], Awaitable[Any]], inner_handler
@@ -3655,32 +3715,79 @@ class _ValidatingAgentProtocolRouter(AgentProtocolRouter):
                 method: str, params: Any | None, is_notification: bool
             ) -> Any:
                 if not is_notification:
-                    _validate_raw_initial_config_options(method, params)
+                    selected_version = getattr(inner_handler, "_selected_version", None)
+                    if selected_version == _ACP_V2_PROTOCOL_VERSION:
+                        _validate_v2_raw_params(method, params)
+                    else:
+                        _validate_raw_initial_config_options(method, params)
                 return await typed_handler(method, params, is_notification)
 
             raw_conn._handler = validating_handler
+        if raw_conn is not None and callable(inner_execute_request):
+            typed_execute = cast(
+                Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
+                inner_execute_request,
+            )
+
+            async def validating_execute_request(
+                message: dict[str, Any],
+            ) -> dict[str, Any]:
+                if (
+                    "id" in message
+                    and message["id"] is None
+                    and getattr(inner_handler, "_selected_version", None) != 1
+                ):
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": RequestError.invalid_request({
+                            "details": "JSON-RPC request id must not be null"
+                        }).to_error_obj(),
+                    }
+                return await typed_execute(message)
+
+            raw_conn._execute_request = validating_execute_request
         return protocol_conn
 
 
 async def run_agent(
     *,
     agent: VibeAcpAgent,
+    v2_agent_factory: Callable[[Any], Any] | None = None,
     use_unstable_protocol: bool = False,
     observers: list[Any] | None = None,
 ) -> None:
     router = _ValidatingAgentProtocolRouter(
-        v1=lambda _conn: agent, use_unstable_protocol=use_unstable_protocol
+        v1=lambda _conn: agent,
+        v2=v2_agent_factory,
+        use_unstable_protocol=use_unstable_protocol,
     )
     await router.run(observers=observers)
 
 
-async def _serve_acp_agent(agent: VibeAcpAgent) -> None:
+async def _serve_acp_agent(
+    agent: VibeAcpAgent, *, environ_before_dotenv_load: Mapping[str, str] | None = None
+) -> None:
+    v2_agents: list[Any] = []
+
+    def create_v2_agent(_conn: Any) -> Any:
+        from vibe.acp.v2.agent import VibeAcpV2Agent
+
+        created = VibeAcpV2Agent(environ_before_dotenv_load=environ_before_dotenv_load)
+        v2_agents.append(created)
+        return created
+
     try:
         await run_agent(
-            agent=agent, use_unstable_protocol=True, observers=[acp_message_observer]
+            agent=agent,
+            v2_agent_factory=create_v2_agent,
+            use_unstable_protocol=True,
+            observers=[acp_message_observer],
         )
     finally:
         await agent.close()
+        for v2_agent in v2_agents:
+            await v2_agent.close()
 
 
 def _terminate_server(server: asyncio.Task[None]) -> None:
@@ -3701,7 +3808,9 @@ def run_acp_server(
         nonlocal server
         server = asyncio.current_task()
         with waking_loop_on_signals():
-            await _serve_acp_agent(agent)
+            await _serve_acp_agent(
+                agent, environ_before_dotenv_load=environ_before_dotenv_load
+            )
 
     def handle_sigterm(_signum: int, _frame: Any) -> None:
         nonlocal terminating
