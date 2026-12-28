@@ -58,6 +58,8 @@ from vibe.app_server.protocol import (
     ReviewStateResponse,
     ReviewTurnDiffParams,
     ReviewTurnDiffResponse,
+    SessionArchiveParams,
+    SessionArchiveResponse,
     SessionCompactParams,
     SessionCompactResponse,
     SessionDeleteParams,
@@ -85,6 +87,8 @@ from vibe.app_server.protocol import (
     SessionSettingsUpdateParams,
     SessionShellCommandParams,
     SessionShellCommandResponse,
+    SessionSuggestPromptParams,
+    SessionSuggestPromptResponse,
     SessionTitleUpdateParams,
     SessionTitleUpdateResponse,
     WorkspacePromptPrepareParams,
@@ -214,6 +218,29 @@ class SessionResource:
                 "session/delete", SessionDeleteParams(session_id=session_id)
             ),
         )
+
+    async def archive(self, *, archived: bool) -> SessionArchiveResponse:
+        client = await self._connection.connect()
+        return validate_wire(
+            SessionArchiveResponse,
+            await client.request(
+                "session/archive",
+                SessionArchiveParams(
+                    session_id=self._state.session_id, archived=archived
+                ),
+            ),
+        )
+
+    async def suggest_prompt(self) -> str | None:
+        client = await self._connection.connect()
+        response = validate_wire(
+            SessionSuggestPromptResponse,
+            await client.request(
+                "session/suggestPrompt",
+                SessionSuggestPromptParams(session_id=self._state.session_id),
+            ),
+        )
+        return response.text
 
     async def rename(self, title: str) -> str:
         return (await self.rename_with_metadata(title)).title

@@ -160,6 +160,10 @@ async def peer(
 
 
 async def _new_session(peer: _Peer, cwd: Path) -> str:
+    await peer.call(
+        "initialize",
+        {"protocolVersion": 1, "clientCapabilities": {"session": {"tokenUsage": {}}}},
+    )
     response = await peer.call("session/new", {"cwd": str(cwd), "mcpServers": []})
     return response["result"]["sessionId"]
 
@@ -207,7 +211,8 @@ async def test_a_prompt_sent_during_a_loop_turn_runs_once_that_turn_ends(
 
     assert response.get("error") is None
     assert response["result"]["stopReason"] == "end_turn"
-    assert response["result"]["usage"]["outputTokens"] == 50
+    token_updates = [u for u in peer.updates if u["sessionUpdate"] == "token_usage"]
+    assert token_updates[-1]["usage"]["outputTokens"] == 50
     assert sentry_events == []
 
 
@@ -366,7 +371,7 @@ async def test_cancelling_a_prompt_waiting_for_a_loop_turn_answers_cancelled(
 
     assert response.get("error") is None
     assert response["result"]["stopReason"] == "cancelled"
-    assert response["result"]["usage"]["totalTokens"] == 0
+    assert not any(u["sessionUpdate"] == "token_usage" for u in peer.updates)
     # The client sees the loop turn's updates while its prompt waits, so cancel stops it too.
     async with asyncio.timeout(10):
         while sessions.current.turn_active:
@@ -584,7 +589,8 @@ async def test_a_prompt_waits_for_the_loop_turn_to_settle_before_it_starts(
 
     assert settled
     assert response["result"]["stopReason"] == "end_turn"
-    assert response["result"]["usage"]["outputTokens"] == 50
+    token_updates = [u for u in peer.updates if u["sessionUpdate"] == "token_usage"]
+    assert token_updates[-1]["usage"]["outputTokens"] == 50
     assert sentry_events == []
 
 

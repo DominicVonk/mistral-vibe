@@ -1,23 +1,47 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, assert_never, cast
 
 from acp.schema import (
     AgentMessageChunk,
+    AgentPlanContentUpdate,
     AgentPlanUpdate,
     AgentThoughtChunk,
     BlobResourceContents as AcpBlobResourceContents,
     ContentToolCallContent,
+    CursorAnchor1,
+    CursorAnchor2,
+    CursorAnchor3,
+    CursorAnchor4,
+    CursorAnchor5,
+    CursorAnchor6,
+    CursorCapabilities,
+    CursorForkCapabilities,
     EmbeddedResourceContentBlock as AcpEmbeddedResourceContentBlock,
+    Error as AcpError,
     FileEditToolCallContent,
     ImageContentBlock as AcpImageContentBlock,
     PlanEntry,
+    PlanUpdateItems,
     ResourceContentBlock as AcpResourceContentBlock,
     SessionInfoUpdate,
+    SessionUpdateCompactionUpdate,
+    SessionUpdateCursorUpdate,
+    SessionUpdateNotice,
+    SessionUpdateSessionMessage,
+    SessionUpdateSubagentUpdate,
+    StateUpdate1,
+    StateUpdate3,
+    StateUpdate210,
+    StateUpdate215,
+    StateUpdate217,
+    SubagentSessionCapabilities,
     TextContentBlock as AcpTextContentBlock,
     TextResourceContents as AcpTextResourceContents,
+    ToolCallContentSession,
     ToolCallLocation,
     ToolCallProgress,
     ToolCallStart,
@@ -29,6 +53,7 @@ from acp.schema import (
 from pydantic import BaseModel, JsonValue
 
 from vibe.acp._schema import SessionUpdate, ToolCallContentVariant
+from vibe.acp.exceptions import INTERNAL_ERROR
 from vibe.acp.user_display_content import USER_DISPLAY_CONTENT_META_KEY
 from vibe.app_server.events import (
     AppServerEvent,
@@ -37,11 +62,14 @@ from vibe.app_server.events import (
     SessionUpdated,
 )
 from vibe.app_server.models import (
+    ArchivedSessionStatus,
     BlockedEffectState,
+    BlockedSessionStatus,
     CancelledEffectState,
     CompletedEffectState,
     EffectDetail,
     FailedEffectState,
+    FailedSessionStatus,
     FileEditEffectBatchInput,
     FileEditEffectDetail,
     FileEditEffectInput,
@@ -56,11 +84,14 @@ from vibe.app_server.models import (
     FileWriteEffectDetail,
     FileWriteEffectInput,
     FileWriteEffectOutput,
+    GoalNoticeDetail,
     HookNoticeDetail,
+    IdleSessionStatus,
     ImageContentBlock,
     InlineImageSource,
     PendingEffectState,
     PublicCheckpointEntry,
+    PublicChildSession,
     PublicEffectEntry,
     PublicEntryGenerationStatus,
     PublicHistoryEntry,
@@ -71,6 +102,8 @@ from vibe.app_server.models import (
     PublicSessionState,
     ResourceContentBlock,
     RunningEffectState,
+    RunningSessionStatus,
+    ScheduledLoopFiredNoticeDetail,
     SessionTitleUpdatedNoticeDetail,
     ShellEffectDetail,
     ShellEffectOutput,
@@ -85,6 +118,7 @@ from vibe.app_server.models import (
     TodoEffectInput,
     TodoEffectItem,
     TodoEffectOutput,
+    UnreadableEntryNoticeDetail,
     WebFetchEffectDetail,
     WebFetchEffectInput,
     WebFetchEffectOutput,
@@ -123,47 +157,286 @@ _TOOL_KINDS: dict[ToolEffectKind, ToolKind] = {
 
 # Recorded in the session journal but not shown in the conversation.
 _JOURNAL_ONLY_CHECKPOINT_KINDS = frozenset({"agent_change"})
+_DEFAULT_OPTIONS_INSTANCE: SessionUpdateOptions | None = None
 
 
-def replay_session_updates(state: PublicSessionState) -> list[SessionUpdate]:
+@dataclass(frozen=True, slots=True)
+class SessionUpdateOptions:
+    plan_operations: bool = False
+    compaction: bool = False
+    notices: bool = False
+    cursors: bool = False
+    subagents: bool = False
+
+
+def _resolved_options(options: SessionUpdateOptions | None) -> SessionUpdateOptions:
+    global _DEFAULT_OPTIONS_INSTANCE
+    if options is not None:
+        return options
+    if _DEFAULT_OPTIONS_INSTANCE is None:
+        _DEFAULT_OPTIONS_INSTANCE = SessionUpdateOptions()
+    return _DEFAULT_OPTIONS_INSTANCE
+
+
+def notice_update(
+    severity: Literal["info", "warning", "error"],
+    title: str,
+    description: str | None = None,
+) -> SessionUpdateNotice:
+    return SessionUpdateNotice(
+        session_update="notice",
+        severity=severity,
+        title=title.strip() or "Notice",
+        description=description,
+    )
+
+
+def entity_from_update(update: SessionUpdate) -> tuple[str, str] | None:
+    result: tuple[str, str] | None = None
+    match update:
+        case UserMessageChunk(message_id=message_id) if message_id:
+            result = ("user_message", message_id)
+        case AgentMessageChunk(message_id=message_id) if message_id:
+            result = ("agent_message", message_id)
+        case AgentThoughtChunk(message_id=message_id) if message_id:
+            result = ("agent_thought", message_id)
+        case ToolCallStart(tool_call_id=tool_call_id) if tool_call_id:
+            result = ("tool_call", tool_call_id)
+        case SessionUpdateCompactionUpdate(compaction_id=compaction_id) if (
+            compaction_id
+        ):
+            result = ("compaction", compaction_id)
+        case SessionUpdateSessionMessage(message_id=message_id) if message_id:
+            result = ("session_message", message_id)
+    return result
+
+
+def build_fork_cursor_update(
+    user_entry_id: str, entity_type: str, entity_id: str
+) -> SessionUpdateCursorUpdate | None:
+    anchor: (
+        CursorAnchor1
+        | CursorAnchor2
+        | CursorAnchor3
+        | CursorAnchor4
+        | CursorAnchor5
+        | CursorAnchor6
+        | None
+    )
+    match entity_type:
+        case "user_message":
+            anchor = CursorAnchor1(
+                type="user_message", message_id=entity_id, position="after"
+            )
+        case "agent_message":
+            anchor = CursorAnchor2(
+                type="agent_message", message_id=entity_id, position="after"
+            )
+        case "agent_thought":
+            anchor = CursorAnchor3(
+                type="agent_thought", message_id=entity_id, position="after"
+            )
+        case "session_message":
+            anchor = CursorAnchor4(
+                type="session_message", message_id=entity_id, position="after"
+            )
+        case "tool_call":
+            anchor = CursorAnchor5(
+                type="tool_call", tool_call_id=entity_id, position="after"
+            )
+        case "compaction":
+            anchor = CursorAnchor6(
+                type="compaction", compaction_id=entity_id, position="after"
+            )
+        case _:
+            anchor = None
+    if anchor is None:
+        return None
+    return SessionUpdateCursorUpdate(
+        session_update="cursor_update",
+        cursor_id=f"turn:{user_entry_id}",
+        capabilities=CursorCapabilities(fork=CursorForkCapabilities()),
+        anchor=anchor,
+    )
+
+
+def subagent_update_for_child(
+    child: PublicChildSession,
+    *,
+    cwd: str | None = None,
+    additional_directories: list[str] | None = None,
+) -> SessionUpdateSubagentUpdate:
+    state: (
+        StateUpdate1 | StateUpdate3 | StateUpdate210 | StateUpdate215 | StateUpdate217
+    )
+    match child.status:
+        case RunningSessionStatus():
+            state = StateUpdate1(state="running")
+        case BlockedSessionStatus():
+            state = StateUpdate3(state="requires_action")
+        case FailedSessionStatus(message=message):
+            state = StateUpdate215(
+                state="idle",
+                stop_reason="error",
+                error=AcpError(
+                    code=INTERNAL_ERROR, message=message or "Subagent failed"
+                ),
+            )
+        case IdleSessionStatus() | ArchivedSessionStatus():
+            state = StateUpdate210(state="idle", stop_reason="end_turn")
+        case _:
+            state = StateUpdate217(state="idle")
+    abs_cwd = cwd if cwd and Path(cwd).is_absolute() else None
+    abs_dirs = (
+        [entry for entry in additional_directories if Path(entry).is_absolute()]
+        if additional_directories
+        else None
+    )
+    return SessionUpdateSubagentUpdate(
+        session_update="subagent_update",
+        session_id=child.id,
+        title=child.name or child.agent_type or None,
+        description=child.agent_type or None,
+        capabilities=SubagentSessionCapabilities(),
+        state=state,
+        cwd=abs_cwd,
+        additional_directories=abs_dirs or None,
+    )
+
+
+def replay_session_updates(
+    state: PublicSessionState,
+    *,
+    options: SessionUpdateOptions | None = None,
+    fork_cursors_out: dict[str, str] | None = None,
+) -> list[SessionUpdate]:
+    resolved = _resolved_options(options)
     updates: list[SessionUpdate] = []
     if display_title := _display_title(state.session):
         updates.append(_session_info_update(display_title, state.session.updated_at))
+    announced_children: set[str] = set()
+    if resolved.subagents:
+        for child in state.child_sessions:
+            updates.append(
+                subagent_update_for_child(
+                    child,
+                    cwd=state.session.cwd,
+                    additional_directories=state.session.workspace_roots,
+                )
+            )
+            announced_children.add(child.id)
+    seen_entities: set[tuple[str, str]] = set()
+    current_user_id: str | None = None
+    last_turn_entity: tuple[str, str] | None = None
+
+    def flush_turn_cursor() -> None:
+        nonlocal last_turn_entity
+        if not resolved.cursors or current_user_id is None or last_turn_entity is None:
+            return
+        cursor = build_fork_cursor_update(
+            current_user_id, last_turn_entity[0], last_turn_entity[1]
+        )
+        if cursor is not None:
+            updates.append(cursor)
+            if fork_cursors_out is not None:
+                fork_cursors_out[cursor.cursor_id] = current_user_id
+        last_turn_entity = None
+
     for entry in state.history or []:
         if isinstance(entry, PublicNoticeEntry) and isinstance(
             entry.detail, SessionTitleUpdatedNoticeDetail
         ):
             continue
-        updates.extend(replay_history_entry(entry))
+        if isinstance(entry, PublicMessageEntry) and entry.role == "user":
+            flush_turn_cursor()
+            current_user_id = entry.id
+        if (
+            resolved.subagents
+            and isinstance(entry, PublicEffectEntry)
+            and isinstance(entry.detail, SubagentEffectDetail)
+            and entry.detail.child_session_id is not None
+            and entry.detail.child_session_id not in announced_children
+        ):
+            child_id = entry.detail.child_session_id
+            agent_label = entry.detail.input.agent if entry.detail.input else None
+            updates.append(
+                SessionUpdateSubagentUpdate(
+                    session_update="subagent_update",
+                    session_id=child_id,
+                    title=agent_label or entry.title,
+                    description=agent_label,
+                    capabilities=SubagentSessionCapabilities(),
+                    state=StateUpdate210(state="idle", stop_reason="end_turn"),
+                    cwd=state.session.cwd
+                    if state.session.cwd and Path(state.session.cwd).is_absolute()
+                    else None,
+                )
+            )
+            announced_children.add(child_id)
+        entry_updates = replay_history_entry(
+            entry, options=resolved, announced_children=announced_children
+        )
+        for update in entry_updates:
+            updates.append(update)
+            entity = entity_from_update(update)
+            if entity is not None and entity not in seen_entities:
+                seen_entities.add(entity)
+                last_turn_entity = entity
+    flush_turn_cursor()
     return updates
 
 
-def replay_history_entry(entry: PublicHistoryEntry) -> list[SessionUpdate]:
+def _checkpoint_updates(
+    entry: PublicCheckpointEntry,
+    *,
+    options: SessionUpdateOptions,
+    progress: bool = False,
+) -> list[SessionUpdate]:
+    if entry.kind in _JOURNAL_ONLY_CHECKPOINT_KINDS:
+        return []
+    if entry.kind == "compaction" and options.compaction:
+        return [_compaction_update(entry)]
+    return [_checkpoint_progress(entry) if progress else _checkpoint_start(entry)]
+
+
+def replay_history_entry(
+    entry: PublicHistoryEntry,
+    *,
+    options: SessionUpdateOptions | None = None,
+    announced_children: set[str] | None = None,
+) -> list[SessionUpdate]:
+    resolved = _resolved_options(options)
     match entry:
         case PublicMessageEntry():
             return _message_updates(entry)
         case PublicReasoningEntry():
             return _reasoning_updates(entry)
         case PublicEffectEntry():
-            return _effect_replay_updates(entry)
-        case PublicCheckpointEntry():
-            return (
-                []
-                if entry.kind in _JOURNAL_ONLY_CHECKPOINT_KINDS
-                else [_checkpoint_start(entry)]
+            return _effect_replay_updates(
+                entry, options=resolved, announced_children=announced_children
             )
+        case PublicCheckpointEntry():
+            return _checkpoint_updates(entry, options=resolved)
         case PublicNoticeEntry():
-            return _notice_updates(entry)
+            return _notice_updates(entry, options=resolved)
         case _:
             return []
 
 
-def _notice_updates(entry: PublicNoticeEntry) -> list[SessionUpdate]:
+def _notice_updates(
+    entry: PublicNoticeEntry, *, options: SessionUpdateOptions
+) -> list[SessionUpdate]:
     match entry.detail:
         case SessionTitleUpdatedNoticeDetail(title=title):
             return [_session_info_update(title, entry.updated_at)]
         case HookNoticeDetail() as detail:
             return _hook_updates(entry.id, detail)
+        case (
+            GoalNoticeDetail()
+            | ScheduledLoopFiredNoticeDetail()
+            | UnreadableEntryNoticeDetail()
+        ) if options.notices and entry.message.strip():
+            return [notice_update(entry.level, entry.message)]
         case _:
             return []
 
@@ -184,17 +457,26 @@ def _hook_updates(entry_id: str, detail: HookNoticeDetail) -> list[SessionUpdate
 
 
 def session_updates_for_event(
-    event: AppServerEvent, *, omit_user_message_id: str | None = None
+    event: AppServerEvent,
+    *,
+    omit_user_message_id: str | None = None,
+    options: SessionUpdateOptions | None = None,
+    announced_children: set[str] | None = None,
 ) -> list[SessionUpdate]:
+    resolved = _resolved_options(options)
     match event:
         case HistoryEntryAdded(entry=entry) | HistoryEntryUpdated(entry=entry) if (
             _is_user_message(entry, omit_user_message_id)
         ):
             return []
         case HistoryEntryAdded(entry=entry):
-            return _added_entry_updates(entry)
+            return _added_entry_updates(
+                entry, options=resolved, announced_children=announced_children
+            )
         case HistoryEntryUpdated(previous=previous, entry=entry):
-            return _updated_entry_updates(previous, entry)
+            return _updated_entry_updates(
+                previous, entry, options=resolved, announced_children=announced_children
+            )
         case SessionUpdated(previous=previous, session=session):
             # The client renders the title verbatim, so fold the first-message
             # preview into the effective title: an untitled session still gets a
@@ -216,16 +498,27 @@ def _is_user_message(entry: PublicHistoryEntry, message_id: str | None) -> bool:
     )
 
 
-def _added_entry_updates(entry: PublicHistoryEntry) -> list[SessionUpdate]:
+def _added_entry_updates(
+    entry: PublicHistoryEntry,
+    *,
+    options: SessionUpdateOptions,
+    announced_children: set[str] | None = None,
+) -> list[SessionUpdate]:
     if isinstance(entry, PublicNoticeEntry) and isinstance(
         entry.detail, SessionTitleUpdatedNoticeDetail
     ):
         return []
-    return replay_history_entry(entry)
+    return replay_history_entry(
+        entry, options=options, announced_children=announced_children
+    )
 
 
 def _updated_entry_updates(
-    previous: PublicHistoryEntry, entry: PublicHistoryEntry
+    previous: PublicHistoryEntry,
+    entry: PublicHistoryEntry,
+    *,
+    options: SessionUpdateOptions,
+    announced_children: set[str] | None = None,
 ) -> list[SessionUpdate]:
     if isinstance(previous, PublicMessageEntry) and isinstance(
         entry, PublicMessageEntry
@@ -238,13 +531,13 @@ def _updated_entry_updates(
         delta = _text_delta(previous.text, entry.text)
         return _reasoning_updates(entry, text=delta) if delta else []
     if isinstance(previous, PublicEffectEntry) and isinstance(entry, PublicEffectEntry):
-        return _effect_progress_updates(previous, entry)
+        return _effect_progress_updates(
+            previous, entry, options=options, announced_children=announced_children
+        )
     if isinstance(previous, PublicCheckpointEntry) and isinstance(
         entry, PublicCheckpointEntry
     ):
-        if entry.kind in _JOURNAL_ONLY_CHECKPOINT_KINDS:
-            return []
-        return [_checkpoint_progress(entry)]
+        return _checkpoint_updates(entry, options=options, progress=True)
     return []
 
 
@@ -368,21 +661,36 @@ def _reasoning_updates(
     ]
 
 
-def _effect_replay_updates(entry: PublicEffectEntry) -> list[SessionUpdate]:
-    updates: list[SessionUpdate] = [_effect_start(entry)]
-    if plan := _plan_update(entry):
+def _effect_replay_updates(
+    entry: PublicEffectEntry,
+    *,
+    options: SessionUpdateOptions,
+    announced_children: set[str] | None = None,
+) -> list[SessionUpdate]:
+    updates: list[SessionUpdate] = [
+        _effect_start(entry, options=options, announced_children=announced_children)
+    ]
+    if plan := _plan_update(entry, options=options):
         updates.append(plan)
     return updates
 
 
-def _effect_start(entry: PublicEffectEntry) -> ToolCallStart:
+def _effect_start(
+    entry: PublicEffectEntry,
+    *,
+    options: SessionUpdateOptions,
+    announced_children: set[str] | None = None,
+) -> ToolCallStart:
     return ToolCallStart(
         session_update="tool_call",
         tool_call_id=entry.id,
         title=entry.detail.display.summary or entry.title,
+        name=_tool_name(entry.detail),
         kind=_TOOL_KINDS[entry.detail.kind],
         status=_effect_status(entry),
-        content=_replayed_effect_content(entry),
+        content=_replayed_effect_content(
+            entry, options=options, announced_children=announced_children
+        ),
         locations=_effect_locations(entry),
         raw_input=effect_input_json(entry.detail),
         raw_output=_raw_output(entry),
@@ -396,6 +704,7 @@ def permission_tool_call(
     return ToolCallUpdate(
         tool_call_id=tool_call_id,
         title=effect.display.summary or title,
+        name=_tool_name(effect),
         kind=_TOOL_KINDS[effect.kind],
         content=_call_effect_content(effect),
         raw_input=effect_input_json(effect),
@@ -403,8 +712,34 @@ def permission_tool_call(
     )
 
 
+def _newly_linked_child_session_id(
+    previous: PublicEffectEntry,
+    entry: PublicEffectEntry,
+    *,
+    options: SessionUpdateOptions,
+    announced_children: set[str] | None,
+) -> str | None:
+    if not options.subagents or not isinstance(entry.detail, SubagentEffectDetail):
+        return None
+    child_id = entry.detail.child_session_id
+    if child_id is None:
+        return None
+    if (
+        isinstance(previous.detail, SubagentEffectDetail)
+        and previous.detail.child_session_id == child_id
+    ):
+        return None
+    if announced_children is not None and child_id not in announced_children:
+        return None
+    return child_id
+
+
 def _effect_progress_updates(
-    previous: PublicEffectEntry, entry: PublicEffectEntry
+    previous: PublicEffectEntry,
+    entry: PublicEffectEntry,
+    *,
+    options: SessionUpdateOptions,
+    announced_children: set[str] | None = None,
 ) -> list[SessionUpdate]:
     previous_output = _output_text(previous)
     output = _output_text(entry)
@@ -436,11 +771,20 @@ def _effect_progress_updates(
         content.extend(_result_effect_content(entry, output_delta))
     if detail_changed:
         content.extend(_call_effect_content(entry.detail) or [])
+    if (
+        child_session_id := _newly_linked_child_session_id(
+            previous, entry, options=options, announced_children=announced_children
+        )
+    ) is not None:
+        content.append(
+            ToolCallContentSession(type="session", session_id=child_session_id)
+        )
 
     progress = ToolCallProgress(
         session_update="tool_call_update",
         tool_call_id=entry.id,
         title=(entry.detail.display.summary or entry.title) if detail_changed else None,
+        name=_tool_name(entry.detail) if detail_changed else None,
         kind=_TOOL_KINDS[entry.detail.kind],
         status=_effect_status(entry),
         content=content or None,
@@ -454,7 +798,7 @@ def _effect_progress_updates(
         field_meta=_effect_meta(entry),
     )
     updates: list[SessionUpdate] = [progress]
-    if plan := _plan_update(entry):
+    if plan := _plan_update(entry, options=options):
         if became_terminal or state_changed:
             updates.append(plan)
     return updates
@@ -462,17 +806,33 @@ def _effect_progress_updates(
 
 def _replayed_effect_content(
     entry: PublicEffectEntry,
+    *,
+    options: SessionUpdateOptions,
+    announced_children: set[str] | None = None,
 ) -> list[ToolCallContentVariant] | None:
     if entry.generation_status is PublicEntryGenerationStatus.IN_PROGRESS:
         content = _call_effect_content(entry.detail) or []
         if output := _output_text(entry):
             content.append(_text_tool_content(output))
-        return content or None
-
-    output = _output_text(entry)
-    content = _result_effect_content(entry, output)
-    if output:
-        content.insert(0, _text_tool_content(output))
+    else:
+        output = _output_text(entry)
+        content = _result_effect_content(entry, output)
+        if output:
+            content.insert(0, _text_tool_content(output))
+    if (
+        options.subagents
+        and isinstance(entry.detail, SubagentEffectDetail)
+        and entry.detail.child_session_id is not None
+        and (
+            announced_children is None
+            or entry.detail.child_session_id in announced_children
+        )
+    ):
+        content.append(
+            ToolCallContentSession(
+                type="session", session_id=entry.detail.child_session_id
+            )
+        )
     return content or None
 
 
@@ -776,17 +1136,18 @@ def _result_display_text(entry: PublicEffectEntry) -> str:
     return ""
 
 
-def _tool_meta(detail: EffectDetail) -> dict[str, JsonValue]:
+def _tool_name(detail: EffectDetail) -> str:
     return {
-        "tool_name": {
-            "file_system.read_file": "read_file",
-            "file_system.write_file": "write_file",
-            "file_system.edit": "edit",
-            "file_system.bash": "bash",
-            "skill.read": "skill",
-        }.get(detail.tool_name, detail.tool_name),
-        "effect_kind": detail.kind.value,
-    }
+        "file_system.read_file": "read_file",
+        "file_system.write_file": "write_file",
+        "file_system.edit": "edit",
+        "file_system.bash": "bash",
+        "skill.read": "skill",
+    }.get(detail.tool_name, detail.tool_name)
+
+
+def _tool_meta(detail: EffectDetail) -> dict[str, JsonValue]:
+    return {"tool_name": _tool_name(detail), "effect_kind": detail.kind.value}
 
 
 def _effect_meta(entry: PublicEffectEntry) -> dict[str, JsonValue]:
@@ -816,7 +1177,9 @@ def _effect_meta(entry: PublicEffectEntry) -> dict[str, JsonValue]:
     return meta
 
 
-def _plan_update(entry: PublicEffectEntry) -> AgentPlanUpdate | None:
+def _plan_update(
+    entry: PublicEffectEntry, *, options: SessionUpdateOptions
+) -> AgentPlanUpdate | AgentPlanContentUpdate | None:
     if not isinstance(entry.detail, TodoEffectDetail):
         return None
 
@@ -834,10 +1197,34 @@ def _plan_update(entry: PublicEffectEntry) -> AgentPlanUpdate | None:
                 priority=cast(Literal["low", "medium", "high"], item.priority.value),
             )
         )
+    if options.plan_operations:
+        return AgentPlanContentUpdate(
+            session_update="plan_update",
+            plan=PlanUpdateItems(type="items", plan_id="todo", entries=plan_entries),
+            field_meta={"effect_entry_id": entry.id},
+        )
     return AgentPlanUpdate(
         session_update="plan",
         entries=plan_entries,
         field_meta={"effect_entry_id": entry.id},
+    )
+
+
+def _compaction_update(entry: PublicCheckpointEntry) -> SessionUpdateCompactionUpdate:
+    return SessionUpdateCompactionUpdate(
+        session_update="compaction_update",
+        compaction_id=entry.id,
+        status=(
+            "completed"
+            if entry.generation_status is PublicEntryGenerationStatus.COMPLETED
+            else "in_progress"
+        ),
+        summary=(
+            [AcpTextContentBlock(type="text", text=entry.message)]
+            if entry.message
+            else None
+        ),
+        field_meta={"checkpoint_kind": entry.kind},
     )
 
 

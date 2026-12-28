@@ -45,8 +45,10 @@ from vibe.app_server.protocol import ProtocolError, ProtocolErrorCode
 from vibe.utils.platform import is_windows
 from vibe.utils.vibe_home import get_vibe_home
 
-# JSON-RPC 2.0 standard codes
+# JSON-RPC 2.0 and ACP standard codes
 UNAUTHENTICATED = -32000
+RESOURCE_NOT_FOUND = -32002
+INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
@@ -113,11 +115,11 @@ class InvalidRequestError(VibeRequestError):
 
 
 class SessionNotFoundError(VibeRequestError):
-    code = INVALID_PARAMS
+    code = RESOURCE_NOT_FOUND
 
     def __init__(self, session_id: str) -> None:
         super().__init__(
-            message=f"Session not found: {session_id}", data={"session_id": session_id}
+            message=f"Session not found: {session_id}", data={"sessionId": session_id}
         )
 
 

@@ -28,7 +28,7 @@ classifiers = [
     "Topic :: Utilities",
 ]
 dependencies = [
-    "agent-client-protocol==1.0.0",
+    "agent-client-protocol==1.2.0",
     "annotated-types==0.7.0",
     "anyio==4.15.1",
     "attrs==26.1.0",
@@ -185,7 +185,7 @@ constraint-dependencies = [
   "virtualenv>=21.14.13",
 ]
 exclude-newer = "2 days"
-exclude-newer-package = { "mistralai" = false, "mistralai-vibe-harness" = false }
+exclude-newer-package = { "agent-client-protocol" = false, "mistralai" = false, "mistralai-vibe-harness" = false }
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "build_backend/**/*.py" },

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from acp.schema import (
     AgentMessageChunk,
+    AgentPlanContentUpdate,
+    AgentPlanRemovedUpdate,
     AgentPlanUpdate,
     AgentThoughtChunk,
     AudioContentBlock,
     AvailableCommandsUpdate,
+    ConfigOptionUpdate,
     ContentToolCallContent,
     CurrentModeUpdate,
     EmbeddedResourceContentBlock,
@@ -13,10 +16,21 @@ from acp.schema import (
     ImageContentBlock,
     ResourceContentBlock,
     SessionInfoUpdate,
+    SessionUpdateCompactionSummaryChunk,
+    SessionUpdateCompactionUpdate,
+    SessionUpdateCursorUpdate,
+    SessionUpdateNotice,
+    SessionUpdatePromptSuggestionsUpdate,
+    SessionUpdateSessionMessage,
+    SessionUpdateSessionMessageChunk,
+    SessionUpdateSubagentUpdate,
+    SessionUpdateTokenUsage,
     TerminalToolCallContent,
     TextContentBlock,
+    ToolCallContentSession,
     ToolCallProgress,
     ToolCallStart,
+    UsageUpdate,
     UserMessageChunk,
 )
 
@@ -30,17 +44,33 @@ type ContentBlock = (
 )
 
 type SessionUpdate = (
-    AgentMessageChunk
-    | AgentPlanUpdate
+    UserMessageChunk
+    | AgentMessageChunk
     | AgentThoughtChunk
-    | AvailableCommandsUpdate
-    | CurrentModeUpdate
-    | UserMessageChunk
     | ToolCallStart
     | ToolCallProgress
+    | AgentPlanUpdate
+    | AgentPlanContentUpdate
+    | AgentPlanRemovedUpdate
+    | AvailableCommandsUpdate
+    | CurrentModeUpdate
+    | ConfigOptionUpdate
     | SessionInfoUpdate
+    | UsageUpdate
+    | SessionUpdateNotice
+    | SessionUpdateCompactionUpdate
+    | SessionUpdateCompactionSummaryChunk
+    | SessionUpdatePromptSuggestionsUpdate
+    | SessionUpdateCursorUpdate
+    | SessionUpdateTokenUsage
+    | SessionUpdateSubagentUpdate
+    | SessionUpdateSessionMessage
+    | SessionUpdateSessionMessageChunk
 )
 
 type ToolCallContentVariant = (
-    ContentToolCallContent | FileEditToolCallContent | TerminalToolCallContent
+    ContentToolCallContent
+    | FileEditToolCallContent
+    | TerminalToolCallContent
+    | ToolCallContentSession
 )

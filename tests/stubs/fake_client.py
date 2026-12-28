@@ -17,87 +17,52 @@ from acp import (
     WriteTextFileResponse,
 )
 from acp.schema import (
-    AgentMessageChunk,
-    AgentPlanContentUpdate,
-    AgentPlanRemovedUpdate,
-    AgentPlanUpdate,
-    AgentThoughtChunk,
-    AvailableCommandsUpdate,
-    ConfigOptionUpdate,
-    ConnectMcpResponse,
-    CurrentModeUpdate,
-    DisconnectMcpResponse,
+    AuthAccount,
     EnvVariable,
+    MessageMcpResponse,
     PermissionOption,
-    SessionInfoUpdate,
-    SessionUpdateCompactionSummaryChunk,
-    SessionUpdateCompactionUpdate,
-    SessionUpdateNotice,
-    ToolCallProgress,
-    ToolCallStart,
+    QuotaPool,
     ToolCallUpdate,
-    UsageUpdate,
-    UserMessageChunk,
 )
+
+from vibe.acp._schema import SessionUpdate
 
 
 class FakeClient(Client):
     agent: AcpAgent
 
     def __init__(self) -> None:
-        self._session_updates = []
+        self._session_updates: list[SessionNotification] = []
         self.ext_notifications: list[tuple[str, dict[str, Any]]] = []
+        self.auth_status_updates: list[tuple[str, list[AuthAccount] | None]] = []
+        self.quota_status_updates: list[list[QuotaPool]] = []
 
     async def session_update(
-        self,
-        session_id: str,
-        update: UserMessageChunk
-        | AgentMessageChunk
-        | AgentThoughtChunk
-        | ToolCallStart
-        | ToolCallProgress
-        | AgentPlanUpdate
-        | AgentPlanContentUpdate
-        | AgentPlanRemovedUpdate
-        | AvailableCommandsUpdate
-        | CurrentModeUpdate
-        | SessionInfoUpdate
-        | ConfigOptionUpdate
-        | UsageUpdate
-        | SessionUpdateNotice
-        | SessionUpdateCompactionUpdate
-        | SessionUpdateCompactionSummaryChunk,
-        **kwargs: Any,
+        self, session_id: str, update: SessionUpdate, **kwargs: Any
     ) -> None:
         self._session_updates.append(
             SessionNotification(session_id=session_id, update=update)
         )
 
-    async def connect_mcp(self, server_id: str, **kwargs: Any) -> ConnectMcpResponse:
-        raise NotImplementedError()
-
-    async def disconnect_mcp(
-        self, connection_id: str, **kwargs: Any
-    ) -> DisconnectMcpResponse:
-        raise NotImplementedError()
-
     async def mcp_message(
         self,
-        connection_id: str,
+        server_id: str,
+        request_id: str,
         method: str,
         params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        tool_call_id: str | None = None,
         **kwargs: Any,
-    ) -> Any:
+    ) -> MessageMcpResponse:
         raise NotImplementedError()
 
-    async def notify_mcp(
-        self,
-        connection_id: str,
-        method: str,
-        params: dict[str, Any] | None = None,
-        **kwargs: Any,
+    async def auth_status_update(
+        self, state: str, accounts: list[AuthAccount] | None = None, **kwargs: Any
     ) -> None:
-        raise NotImplementedError()
+        self.auth_status_updates.append((state, accounts))
+
+    async def quota_status_update(self, pools: list[QuotaPool], **kwargs: Any) -> None:
+        self.quota_status_updates.append(pools)
 
     async def request_permission(
         self,

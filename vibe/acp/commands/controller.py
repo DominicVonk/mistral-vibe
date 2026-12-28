@@ -12,6 +12,7 @@ from acp.schema import (
     AvailableCommand,
     AvailableCommandInput,
     AvailableCommandsUpdate,
+    SessionUpdateCompactionUpdate,
     TextContentBlock,
     UnstructuredCommandInput,
     UserMessageChunk,
@@ -58,10 +59,12 @@ class AcpCommandController:
         self,
         client: Callable[[], Client],
         dollar_skills: Callable[[], bool] = lambda: False,
+        supports_compaction: Callable[[], bool] = lambda: False,
     ) -> None:
         self._client = client
         # T3 Code lists only `$`-prefixed commands as skills and sends `$name`.
         self._dollar_skills = dollar_skills
+        self._supports_compaction = supports_compaction
 
     async def send_commands(self, session: AcpSession) -> None:
         commands = [
@@ -224,8 +227,18 @@ class AcpCommandController:
         if not session.app_server.history:
             return await self._reply(session, "No conversation history to compact yet.")
         call_id = str(uuid4())
+        use_native_compaction = self._supports_compaction()
         await self._client().session_update(
-            session_id=session.id, update=compact_start_update(call_id)
+            session_id=session.id,
+            update=(
+                SessionUpdateCompactionUpdate(
+                    session_update="compaction_update",
+                    compaction_id=call_id,
+                    status="in_progress",
+                )
+                if use_native_compaction
+                else compact_start_update(call_id)
+            ),
         )
         try:
             summary = await session.app_server.compact(instructions)
@@ -233,11 +246,34 @@ class AcpCommandController:
             error = from_app_server_error(exc.error)
             await self._client().session_update(
                 session_id=session.id,
-                update=compact_error_update(call_id, exc.error.message),
+                update=(
+                    SessionUpdateCompactionUpdate(
+                        session_update="compaction_update",
+                        compaction_id=call_id,
+                        status="failed",
+                        error=exc.error.message,
+                    )
+                    if use_native_compaction
+                    else compact_error_update(call_id, exc.error.message)
+                ),
             )
             raise error from exc
         await self._client().session_update(
-            session_id=session.id, update=compact_end_update(call_id, summary)
+            session_id=session.id,
+            update=(
+                SessionUpdateCompactionUpdate(
+                    session_update="compaction_update",
+                    compaction_id=call_id,
+                    status="completed",
+                    summary=(
+                        [TextContentBlock(type="text", text=summary)]
+                        if summary
+                        else None
+                    ),
+                )
+                if use_native_compaction
+                else compact_end_update(call_id, summary)
+            ),
         )
         return PromptResponse(stop_reason="end_turn")
 

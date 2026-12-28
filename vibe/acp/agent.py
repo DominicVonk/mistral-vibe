@@ -31,19 +31,24 @@ from acp import (
     PromptResponse,
     RequestError,
     SetSessionModeResponse,
-    run_agent,
 )
+from acp.experimental.negotiation import AgentProtocolConnection, AgentProtocolRouter
 from acp.schema import (
     AcceptElicitationResponse,
     AcpMcpServer,
     AgentAuthCapabilities,
     AgentCapabilities,
     AllowedOutcome,
+    ArchiveSessionResponse,
+    AuthAccount,
     AuthenticateResponse,
+    AuthStatusCapabilities,
+    AuthStatusResponse,
     ClientCapabilities,
     CloseSessionResponse,
     ConfigOptionUpdate,
     Cost,
+    CumulativeUsage,
     DeleteSessionResponse,
     ElicitationBooleanPropertySchema,
     ElicitationFormSessionMode,
@@ -57,13 +62,22 @@ from acp.schema import (
     ForkSessionResponse,
     HttpMcpServer,
     Implementation,
+    InitialSessionConfigOption1,
+    InitialSessionConfigOption2,
     ListSessionsResponse,
     LogoutCapabilities,
     LogoutResponse,
     McpCapabilities,
     McpServerStdio,
     PromptCapabilities,
+    PromptSuggestion,
+    QuotaCapabilities,
+    QuotaMeter,
+    QuotaPool,
+    QuotaStatusResponse,
     ResumeSessionResponse,
+    SessionAdditionalDirectoriesCapabilities,
+    SessionArchiveCapabilities,
     SessionCapabilities,
     SessionCloseCapabilities,
     SessionConfigOptionBoolean,
@@ -74,13 +88,30 @@ from acp.schema import (
     SessionInfoUpdate,
     SessionListCapabilities,
     SessionModeState,
+    SessionOptionsCapabilities,
+    SessionOptionsResponse,
     SessionResumeCapabilities,
+    SessionStatusCapabilities,
+    SessionStatusResponse,
+    SessionSystemPromptCapabilities,
+    SessionSystemPromptModeCapabilities,
+    SessionSystemPromptOverrideCapabilities,
+    SessionTitleCapabilities,
+    SessionUpdatePromptSuggestionsUpdate,
+    SessionUpdateSubagentUpdate,
+    SessionUpdateTokenUsage,
     SetSessionConfigOptionResponse,
+    SetSessionTitleResponse,
     SseMcpServer,
+    StateUpdate1,
     StopReason,
+    SubagentSessionCapabilities,
+    SystemPrompt,
     TerminalAuthMethod,
+    TextContentBlock,
     TitledMultiSelectItems,
     ToolCallUpdate,
+    UnarchiveSessionResponse,
     Usage,
     UsageUpdate,
 )
@@ -96,6 +127,7 @@ from vibe.acp.auth import (
     ApiKeyPersister,
     ApiKeyRemover,
     AuthMechanismLoader,
+    AuthStatusReport,
     BrowserSignInServiceFactory,
     CredentialsPersister,
     OnboardingContextLoader,
@@ -136,9 +168,14 @@ from vibe.acp.models import (
 from vibe.acp.oidc_setup import AppServerOidcSetup, OidcSetupPort
 from vibe.acp.session import AcpSession
 from vibe.acp.session_updates import (
+    SessionUpdateOptions,
+    build_fork_cursor_update,
+    entity_from_update,
+    notice_update,
     permission_tool_call,
     replay_session_updates,
     session_updates_for_event,
+    subagent_update_for_child,
 )
 from vibe.acp.tool_io import AcpClientToolHandler
 from vibe.acp.user_display_content import (
@@ -164,6 +201,9 @@ from vibe.app_server.client import AppServerConnectionClosed
 from vibe.app_server.events import (
     AppServerEvent,
     CallbackRequested,
+    ChildSessionUpdated,
+    HistoryEntryAdded,
+    HistoryEntryUpdated,
     ServerWarning,
     SessionUpdated,
     StatsUpdated,
@@ -179,6 +219,7 @@ from vibe.app_server.local import (
     ResumeSessionIntent,
 )
 from vibe.app_server.models import (
+    AccountView,
     ApprovalCallbackDetail,
     ApprovalCallbackOutput,
     ApprovalDecision,
@@ -188,8 +229,12 @@ from vibe.app_server.models import (
     MentionStats,
     PathGrantScope,
     PublicCallbackEntry,
+    PublicChildSession,
+    PublicEffectEntry,
+    PublicMessageEntry,
     PublicRetryCategory,
     PublicTurn,
+    SubagentEffectDetail,
     TokenUsage,
     TurnErrorCode,
     TurnStop,
@@ -402,6 +447,157 @@ def _report_unmapped_turn_error(error: AppServerTurnError) -> None:
 def _require_session_id(session_id: str) -> None:
     if not session_id:
         raise InvalidRequestError("A session ID is required to open a session")
+
+
+def _require_absolute_path(path: str, label: str) -> Path:
+    parsed = Path(path)
+    if not parsed.is_absolute():
+        raise InvalidRequestError(f"{label} must be an absolute path: {path!r}")
+    return parsed
+
+
+def _validate_additional_directories(directories: list[str] | None) -> list[str]:
+    if not directories:
+        return []
+    return [
+        str(_require_absolute_path(directory, "additionalDirectories entry"))
+        for directory in directories
+    ]
+
+
+def _parse_system_prompt(system_prompt: SystemPrompt | None) -> tuple[str, str | None]:
+    if system_prompt is None:
+        return "", None
+    if system_prompt.mode not in {"append", "override"}:
+        raise InvalidRequestError(
+            f"Unsupported systemPrompt mode: {system_prompt.mode!r}"
+        )
+    parts: list[str] = []
+    for block in system_prompt.content:
+        if not isinstance(block, TextContentBlock):
+            raise InvalidRequestError(
+                f"Unsupported systemPrompt content block type: {block.type!r}"
+            )
+        parts.append(block.text)
+    text = "\n\n".join(parts)
+    if system_prompt.mode == "override":
+        return "", text
+    return text, None
+
+
+type _InitialConfigOption = InitialSessionConfigOption1 | InitialSessionConfigOption2
+
+
+def _validate_initial_config_options(
+    config_options: list[_InitialConfigOption] | None,
+) -> list[_InitialConfigOption]:
+    if not config_options:
+        return []
+    seen: set[str] = set()
+    validated: list[_InitialConfigOption] = []
+    for entry in config_options:
+        if not isinstance(entry.config_id, str) or not entry.config_id:
+            raise InvalidRequestError("Initial config option requires configId")
+        if entry.config_id in seen:
+            raise InvalidRequestError(
+                f"Duplicate initial config option: {entry.config_id!r}"
+            )
+        seen.add(entry.config_id)
+        validated.append(entry)
+    return validated
+
+
+def _parse_iso_aware_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+_QUOTA_EXCEEDED_PERCENT = 100.0
+_QUOTA_WARNING_PERCENT = 80.0
+
+
+def _quota_meter_status(used_percent: float) -> str:
+    if used_percent >= _QUOTA_EXCEEDED_PERCENT:
+        return "exceeded"
+    if used_percent >= _QUOTA_WARNING_PERCENT:
+        return "warning"
+    return "ok"
+
+
+def _quota_pools_from_account(account: AccountView) -> list[QuotaPool]:
+    budget = account.budget
+    if budget is None:
+        return []
+    meters: list[QuotaMeter] = [
+        QuotaMeter(
+            meter_id="monthly",
+            label="Monthly allowance",
+            used_percent=round(budget.usage_percentage, 2),
+            window="P1M",
+            resets_at=_parse_iso_aware_datetime(budget.reset_at),
+            status=_quota_meter_status(budget.usage_percentage),
+        )
+    ]
+    window_durations = {"week": "P7D", "day": "P1D"}
+    for window in budget.windows:
+        meters.append(
+            QuotaMeter(
+                meter_id=window.name,
+                label=f"{window.name.capitalize()} allowance",
+                used_percent=round(window.usage_percentage, 2),
+                window=window_durations.get(window.name),
+                resets_at=_parse_iso_aware_datetime(window.resets_at),
+                status=_quota_meter_status(window.usage_percentage),
+            )
+        )
+    state = (
+        "exhausted"
+        if budget.usage_percentage >= _QUOTA_EXCEEDED_PERCENT
+        and not budget.payg_enabled
+        else "available"
+    )
+    return [
+        QuotaPool(
+            pool_id="mistral-vibe-allowance",
+            label="Mistral Vibe Plan",
+            state=state,
+            meters=meters,
+        )
+    ]
+
+
+def _auth_account_from_report(report: AuthStatusReport) -> AuthAccount:
+    match report.state.kind:
+        case AuthStateKind.CLI_OIDC:
+            label = "Mistral Account"
+            description = "Signed in via Mistral AI Studio"
+        case AuthStateKind.PROCESS_ENV:
+            label = "Mistral API Key"
+            description = "Configured via environment variable"
+        case AuthStateKind.OS_KEYRING:
+            label = "Mistral API Key"
+            description = "Stored in system keyring"
+        case AuthStateKind.VIBE_HOME_ENV_FILE:
+            label = "Mistral API Key"
+            description = "Configured in Vibe .env file"
+        case _:
+            label = "Mistral Account"
+            description = "Configured credentials"
+    return AuthAccount(label=label, description=description, active=True)
+
+
+def _config_options_snapshot(
+    options: list[SessionConfigOptionSelect | SessionConfigOptionBoolean],
+) -> list[dict[str, Any]]:
+    return [
+        option.model_dump(mode="json", by_alias=True, exclude_none=True)
+        for option in options
+    ]
 
 
 @contextmanager
@@ -806,8 +1002,12 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         if auth_mechanism_loader is not None:
             auth_kwargs["auth_mechanism_loader"] = auth_mechanism_loader
         self._auth = AcpAuthController(**auth_kwargs)
+        self._last_auth_status_snapshot: dict[str, Any] | None = None
+        self._last_quota_snapshot: list[dict[str, Any]] | None = None
         self._command_controller = AcpCommandController(
-            lambda: self.client, lambda: is_t3_code_client(self.client_info)
+            lambda: self.client,
+            lambda: is_t3_code_client(self.client_info),
+            self._supports_compaction,
         )
 
     @override
@@ -831,7 +1031,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         auth_methods: list[TerminalAuthMethod | Any] = [
             *(await self._auth.browser_methods(delegated=delegated))
         ]
-        if self._client_meta_flag("terminal-auth"):
+        if self._supports_terminal_auth():
             command = sys.executable
             args = (
                 ["--setup"]
@@ -867,18 +1067,31 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             auth_methods = []
         return InitializeResponse(
             agent_capabilities=AgentCapabilities(
-                auth=AgentAuthCapabilities(logout=LogoutCapabilities()),
+                auth=AgentAuthCapabilities(
+                    status=AuthStatusCapabilities(), logout=LogoutCapabilities()
+                ),
+                quota=QuotaCapabilities(),
                 load_session=True,
                 mcp_capabilities=McpCapabilities(http=True, sse=False),
                 prompt_capabilities=PromptCapabilities(
                     audio=False, embedded_context=True, image=True
                 ),
                 session_capabilities=SessionCapabilities(
+                    additional_directories=SessionAdditionalDirectoriesCapabilities(),
+                    archive=SessionArchiveCapabilities(),
                     close=SessionCloseCapabilities(),
                     delete=SessionDeleteCapabilities(),
-                    list=SessionListCapabilities(),
                     fork=SessionForkCapabilities(),
+                    list=SessionListCapabilities(),
+                    options=SessionOptionsCapabilities(),
                     resume=SessionResumeCapabilities(),
+                    status=SessionStatusCapabilities(),
+                    system_prompt=SessionSystemPromptCapabilities(
+                        mode=SessionSystemPromptModeCapabilities(
+                            override=SessionSystemPromptOverrideCapabilities()
+                        )
+                    ),
+                    title=SessionTitleCapabilities(),
                 ),
             ),
             protocol_version=PROTOCOL_VERSION,
@@ -895,13 +1108,73 @@ class VibeAcpAgent(UnsupportedAgentMethods):
     async def authenticate(
         self, method_id: str, **kwargs: Any
     ) -> AuthenticateResponse | None:
-        return await self._auth.authenticate(method_id, kwargs)
+        response = await self._auth.authenticate(method_id, kwargs)
+        await self._emit_auth_status_update_if_changed()
+        return response
 
     @override
     @_reports_unexpected_errors("logout")
     async def logout(self, **kwargs: Any) -> LogoutResponse:
+        del kwargs
         await self._auth.sign_out()
+        await self._emit_auth_status_update_if_changed()
         return LogoutResponse()
+
+    @override
+    @_reports_unexpected_errors("auth/status")
+    async def auth_status(self, **kwargs: Any) -> AuthStatusResponse:
+        del kwargs
+        return await self._build_auth_status()
+
+    async def _build_auth_status(self) -> AuthStatusResponse:
+        try:
+            report = await self._auth.status_report()
+        except Exception:
+            logger.warning("Failed to inspect ACP auth status", exc_info=True)
+            return AuthStatusResponse(state="unknown", accounts=[])
+        if report.state.kind is AuthStateKind.AUTH_NOT_REQUIRED:
+            return AuthStatusResponse(state="not_required", accounts=[])
+        if report.state.can_use_active_provider:
+            return AuthStatusResponse(
+                state="authenticated", accounts=[_auth_account_from_report(report)]
+            )
+        return AuthStatusResponse(state="unauthenticated", accounts=[])
+
+    async def _emit_auth_status_update_if_changed(self) -> None:
+        client = getattr(self, "client", None)
+        if client is None:
+            return
+        status = await self._build_auth_status()
+        snapshot = status.model_dump(
+            mode="json", by_alias=True, exclude={"field_meta"}, exclude_none=True
+        )
+        if snapshot == self._last_auth_status_snapshot:
+            return
+        self._last_auth_status_snapshot = snapshot
+        with suppress(Exception):
+            await client.auth_status_update(
+                state=status.state, accounts=status.accounts
+            )
+
+    @override
+    @_reports_unexpected_errors("quota/status")
+    async def quota_status(self, **kwargs: Any) -> QuotaStatusResponse:
+        del kwargs
+        session = next(iter(self.sessions.values()), None)
+        if session is None:
+            return QuotaStatusResponse(pools=[])
+        try:
+            account = await asyncio.wait_for(
+                session.app_server.resources.account.read(),
+                timeout=_RESET_AT_LOOKUP_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            logger.debug(
+                "Could not read account budget for quota/status", exc_info=True
+            )
+            return QuotaStatusResponse(pools=[])
+        pools = _quota_pools_from_account(account)
+        return QuotaStatusResponse(pools=pools)
 
     @override
     @_reports_unexpected_errors("session/new")
@@ -911,33 +1184,58 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         additional_directories: list[str] | None = None,
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[_InitialConfigOption] | None = None,
         **kwargs: Any,
     ) -> NewSessionResponse:
         del kwargs
+        parsed_cwd = _require_absolute_path(cwd, "cwd")
+        extra_dirs = _validate_additional_directories(additional_directories)
+        instructions, override_prompt = _parse_system_prompt(system_prompt)
+        initial_options = _validate_initial_config_options(config_options)
         return await self._finish_despite_cancel_request(
-            self._new_session(cwd, additional_directories, mcp_servers)
+            self._new_session(
+                parsed_cwd,
+                cwd,
+                extra_dirs,
+                mcp_servers,
+                instructions=instructions,
+                system_prompt=override_prompt,
+                initial_config_options=initial_options,
+            )
         )
 
     async def _new_session(
         self,
-        cwd: str,
-        additional_directories: list[str] | None,
+        parsed_cwd: Path,
+        raw_cwd: str,
+        additional_directories: list[str],
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None,
+        *,
+        instructions: str,
+        system_prompt: str | None,
+        initial_config_options: list[_InitialConfigOption],
     ) -> NewSessionResponse:
         session = await self._create_session(
-            Path(cwd),
+            parsed_cwd,
             NewSessionIntent(),
             workspace_roots=additional_directories,
             mcp_servers=mcp_servers,
+            instructions=instructions,
+            system_prompt=system_prompt,
+            initial_config_options=initial_config_options,
         )
         modes, _ = self._mode_state(session)
+        options = self._config_options(session)
+        session.record_config_options(_config_options_snapshot(options))
+        session.initializing = False
         self._send_usage_update(session)
         return NewSessionResponse(
             session_id=session.id,
             modes=modes,
-            config_options=self._config_options(session),
-            field_meta=await self._trust_meta(session, cwd),
+            config_options=options,
+            field_meta=await self._trust_meta(session, raw_cwd),
         )
 
     @override
@@ -949,43 +1247,81 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None = None,
         additional_directories: list[str] | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[_InitialConfigOption] | None = None,
         **kwargs: Any,
     ) -> LoadSessionResponse | None:
         del kwargs
+        _require_session_id(session_id)
+        self._reject_announced_child(session_id)
+        parsed_cwd = _require_absolute_path(cwd, "cwd")
+        extra_dirs = _validate_additional_directories(additional_directories)
+        instructions, override_prompt = _parse_system_prompt(system_prompt)
+        initial_options = _validate_initial_config_options(config_options)
         return await self._finish_despite_cancel_request(
-            self._load_session(cwd, session_id, mcp_servers, additional_directories)
+            self._load_session(
+                parsed_cwd,
+                cwd,
+                session_id,
+                mcp_servers,
+                extra_dirs,
+                instructions=instructions,
+                system_prompt=override_prompt,
+                initial_config_options=initial_options,
+            )
         )
 
     async def _load_session(
         self,
-        cwd: str,
+        parsed_cwd: Path,
+        raw_cwd: str,
         session_id: str,
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None,
-        additional_directories: list[str] | None,
+        additional_directories: list[str],
+        *,
+        instructions: str,
+        system_prompt: str | None,
+        initial_config_options: list[_InitialConfigOption],
     ) -> LoadSessionResponse:
-        _require_session_id(session_id)
         await self._wait_until_opened(session_id)
         # An editor reloads a thread it already has open: reuse that session,
         # and any turn it runs, instead of opening it a second time.
         session = self.sessions.get(session_id)
         if session is None:
             session = await self._create_session(
-                Path(cwd),
+                parsed_cwd,
                 ResumeSessionIntent(session_id),
                 acp_session_id=session_id,
                 workspace_roots=additional_directories,
                 mcp_servers=mcp_servers,
+                instructions=instructions,
+                system_prompt=system_prompt,
+                initial_config_options=initial_config_options,
             )
+        elif initial_config_options:
+            session.initializing = True
+            await self._apply_initial_config_options(session, initial_config_options)
         await self._load_complete_history(session)
-        for update in replay_session_updates(session.app_server.state):
+        session.reset_replay_tracking()
+        for update in replay_session_updates(
+            session.app_server.state,
+            options=self._session_update_options(),
+            fork_cursors_out=session.fork_cursors,
+        ):
+            if isinstance(update, SessionUpdateSubagentUpdate):
+                session.announced_children.add(update.session_id)
             await self.client.session_update(session_id=session.id, update=update)
-        self._send_usage_update(session)
+            session.record_emitted_entity(entity_from_update(update))
         modes, _ = self._mode_state(session)
+        options = self._config_options(session)
+        session.record_config_options(_config_options_snapshot(options))
+        session.initializing = False
+        self._send_usage_update(session)
         return LoadSessionResponse(
             modes=modes,
-            config_options=self._config_options(session),
-            field_meta=await self._trust_meta(session, cwd),
+            config_options=options,
+            field_meta=await self._trust_meta(session, raw_cwd),
         )
 
     async def _wait_until_opened(self, session_id: str) -> None:
@@ -1002,6 +1338,9 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         workspace_roots: list[str] | None = None,
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None = None,
+        instructions: str = "",
+        system_prompt: str | None = None,
+        initial_config_options: list[_InitialConfigOption] | None = None,
     ) -> AcpSession:
         if not isinstance(intent, ResumeSessionIntent):
             return await self._open_acp_session(
@@ -1010,6 +1349,9 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 acp_session_id=acp_session_id,
                 workspace_roots=workspace_roots,
                 mcp_servers=mcp_servers,
+                instructions=instructions,
+                system_prompt=system_prompt,
+                initial_config_options=initial_config_options,
             )
         resuming = asyncio.Event()
         self._resuming[intent.session_id] = resuming
@@ -1020,6 +1362,9 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 acp_session_id=acp_session_id,
                 workspace_roots=workspace_roots,
                 mcp_servers=mcp_servers,
+                instructions=instructions,
+                system_prompt=system_prompt,
+                initial_config_options=initial_config_options,
             )
         finally:
             resuming.set()
@@ -1035,6 +1380,9 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         workspace_roots: list[str] | None,
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None,
+        instructions: str = "",
+        system_prompt: str | None = None,
+        initial_config_options: list[_InitialConfigOption] | None = None,
     ) -> AcpSession:
         client_tool_handler = AcpClientToolHandler(self.client)
         try:
@@ -1051,6 +1399,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                         workspace_roots=workspace_roots or [],
                         disabled_tools=disabled_tools,
                         mcp_servers=_project_acp_mcp_servers(mcp_servers or [], cwd),
+                        instructions=instructions,
+                        system_prompt=system_prompt,
                     ),
                     session=intent,
                     client_tool_handler=client_tool_handler,
@@ -1090,12 +1440,15 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             cwd=cwd.resolve(),
             commands=commands,
         )
+        session.initializing = True
         self.sessions[session.id] = session
         # The forwarder keeps the app server's queue drained during the wait.
         session.spawn(self._forward_unsolicited_events(session))
         # Before the config subscription and the commands, so neither sends a
         # picker update for a session the client has no id for yet.
         await self._wait_for_model_catalog(session)
+        if initial_config_options:
+            await self._apply_initial_config_options(session, initial_config_options)
         # A session also loads an org config or model catalog while idle:
         # sending its config options on every config change updates the
         # client's model and mode pickers before the next message.
@@ -1105,6 +1458,59 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         session.spawn(self._warm_up(session))
         session.spawn(self._send_initial_commands(session))
         return session
+
+    async def _apply_initial_config_options(
+        self, session: AcpSession, entries: list[_InitialConfigOption]
+    ) -> None:
+        # Inapplicable initial entries (unknown configId, mismatched type, or
+        # unoffered value) are silently ignored per ACP session-config-options.
+        for entry in entries:
+            if isinstance(entry, InitialSessionConfigOption1):
+                continue
+            offered = {
+                option.id: option
+                for option in self._config_options(session)
+                if isinstance(option, SessionConfigOptionSelect)
+            }
+            option = offered.get(entry.config_id)
+            if option is None:
+                continue
+            allowed = {choice.value for choice in option.options}
+            if entry.value not in allowed or entry.value == option.current_value:
+                continue
+            with suppress(AppServerResponseError, ValueError):
+                await self._apply_select_config_option(
+                    session, entry.config_id, entry.value
+                )
+
+    async def _apply_select_config_option(
+        self, session: AcpSession, config_id: str, value: str
+    ) -> None:
+        match config_id:
+            case "mode" if self._is_primary_mode(session, value):
+                await session.app_server.resources.agents.switch_policy(value)
+            case "agent" if self._is_primary_agent(session, value):
+                await session.app_server.resources.agents.switch(value)
+            case "model" if value.strip():
+                await session.app_server.resources.config.write_model(
+                    model_alias=value, session_only=True
+                )
+            case "thinking" if value.strip():
+                await session.app_server.resources.config.set_thinking(
+                    value, session_only=True
+                )
+            case "max_turns":
+                await session.app_server.resources.sessions.update_settings(
+                    max_turns=int(value)
+                )
+            case "max_tokens":
+                await session.app_server.resources.sessions.update_settings(
+                    max_tokens=int(value)
+                )
+            case _:
+                raise InvalidRequestError(
+                    f"Unsupported config option {config_id}={value!r}"
+                )
 
     @staticmethod
     async def _wait_for_model_catalog(session: AcpSession) -> None:
@@ -1135,6 +1541,88 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             and capabilities.field_meta
             and capabilities.field_meta.get(name) is True
         )
+
+    def _supports_terminal_auth(self) -> bool:
+        capabilities = self.client_capabilities
+        return bool(
+            (capabilities and capabilities.auth and capabilities.auth.terminal is True)
+            or self._client_meta_flag("terminal-auth")
+        )
+
+    def _supports_plan_operations(self) -> bool:
+        capabilities = self.client_capabilities
+        return bool(capabilities and capabilities.plan is not None)
+
+    def _supports_compaction(self) -> bool:
+        capabilities = self.client_capabilities
+        return bool(
+            capabilities
+            and capabilities.session
+            and capabilities.session.compaction is not None
+        )
+
+    def _supports_notices(self) -> bool:
+        capabilities = self.client_capabilities
+        return bool(
+            capabilities
+            and capabilities.session
+            and capabilities.session.notices is not None
+        )
+
+    def _supports_cursors(self) -> bool:
+        capabilities = self.client_capabilities
+        return bool(
+            capabilities
+            and capabilities.session
+            and capabilities.session.cursors is not None
+        )
+
+    def _supports_token_usage(self) -> bool:
+        capabilities = self.client_capabilities
+        return bool(
+            capabilities
+            and capabilities.session
+            and capabilities.session.token_usage is not None
+        )
+
+    def _supports_prompt_suggestions(self) -> bool:
+        capabilities = self.client_capabilities
+        return bool(
+            capabilities
+            and capabilities.session
+            and capabilities.session.prompt_suggestions is not None
+        )
+
+    def _supports_subagents(self) -> bool:
+        capabilities = self.client_capabilities
+        return bool(capabilities and capabilities.subagents is not None)
+
+    def _session_update_options(self) -> SessionUpdateOptions:
+        return SessionUpdateOptions(
+            plan_operations=self._supports_plan_operations(),
+            compaction=self._supports_compaction(),
+            notices=self._supports_notices(),
+            cursors=self._supports_cursors(),
+            subagents=self._supports_subagents(),
+        )
+
+    def _is_announced_child(self, session_id: str) -> bool:
+        return any(
+            session_id in session.announced_children
+            for session in self.sessions.values()
+        )
+
+    def _all_announced_children(self) -> set[str]:
+        children: set[str] = set()
+        for session in self.sessions.values():
+            children.update(session.announced_children)
+        return children
+
+    def _reject_announced_child(self, session_id: str) -> None:
+        if self._is_announced_child(session_id):
+            raise InvalidRequestError(
+                f"Session {session_id} is a child subagent session"
+            )
 
     def _supports_user_input(self) -> bool:
         capabilities = self.client_capabilities
@@ -1183,6 +1671,11 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             "MCP OAuth login is required for: "
             f"{', '.join(aliases)}. Run `/mcp login <alias>` in Vibe."
         )
+        if self._supports_notices():
+            await self.client.session_update(
+                session_id=session.id, update=notice_update("warning", message)
+            )
+            return
         await self._command_controller.message(session, message)
 
     async def _forward_unsolicited_events(self, session: AcpSession) -> None:
@@ -1247,13 +1740,23 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             # Standard ACP clients only see `session/update`, not the extension.
             self._send_usage_update(session)
             return
+        if isinstance(event, ChildSessionUpdated):
+            if self._supports_subagents():
+                await self._emit_subagent_update(session, event.child_session)
+            return
         if (
             isinstance(event, ServerWarning)
             and event.params.warning.code == INTEGRATIONS_UNAVAILABLE_WARNING
         ):
-            await self._command_controller.message(
-                session, event.params.warning.message
-            )
+            if self._supports_notices():
+                await self.client.session_update(
+                    session_id=session.id,
+                    update=notice_update("warning", event.params.warning.message),
+                )
+            else:
+                await self._command_controller.message(
+                    session, event.params.warning.message
+                )
             return
         # A profile switch the client did not request (e.g. the org config
         # disabling the active agent) patches the session's `agent`. The mode is
@@ -1263,13 +1766,69 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         # reflects the new profile (mode + model + thinking) on the selector.
         if isinstance(event, SessionUpdated) and _session_agent_changed(event):
             await self._send_config_options(session)
-        for update in session_updates_for_event(
-            event, omit_user_message_id=omit_user_message_id
+        if self._supports_subagents() and isinstance(
+            event, HistoryEntryAdded | HistoryEntryUpdated
         ):
+            await self._ensure_subagent_announced_for_effect(session, event.entry)
+        for update in session_updates_for_event(
+            event,
+            omit_user_message_id=omit_user_message_id,
+            options=self._session_update_options(),
+            announced_children=session.announced_children,
+        ):
+            if (
+                session.explicit_title is not None
+                and isinstance(update, SessionInfoUpdate)
+                and update.title is not None
+                and update.title != session.explicit_title
+            ):
+                continue
             await self.client.session_update(session_id=session.id, update=update)
+            session.record_emitted_entity(entity_from_update(update))
             session.last_update_at = time.monotonic()
         if isinstance(event, StatsUpdated):
             self._send_usage_update(session)
+
+    async def _emit_subagent_update(
+        self, session: AcpSession, child: PublicChildSession
+    ) -> None:
+        update = subagent_update_for_child(child, cwd=str(session.cwd))
+        snapshot = update.model_dump(mode="json", by_alias=True, exclude_none=True)
+        if session.announced_child_snapshots.get(child.id) == snapshot:
+            return
+        session.announced_child_snapshots[child.id] = snapshot
+        session.announced_children.add(child.id)
+        await self.client.session_update(session_id=session.id, update=update)
+        session.last_update_at = time.monotonic()
+
+    async def _ensure_subagent_announced_for_effect(
+        self, session: AcpSession, entry: Any
+    ) -> None:
+        if (
+            not isinstance(entry, PublicEffectEntry)
+            or not isinstance(entry.detail, SubagentEffectDetail)
+            or entry.detail.child_session_id is None
+        ):
+            return
+        child_id = entry.detail.child_session_id
+        if child_id in session.announced_children:
+            return
+        label = entry.detail.input.agent if entry.detail.input else None
+        update = SessionUpdateSubagentUpdate(
+            session_update="subagent_update",
+            session_id=child_id,
+            title=label or entry.title,
+            description=label,
+            capabilities=SubagentSessionCapabilities(),
+            state=StateUpdate1(state="running"),
+            cwd=str(session.cwd) if session.cwd.is_absolute() else None,
+        )
+        session.announced_child_snapshots[child_id] = update.model_dump(
+            mode="json", by_alias=True, exclude_none=True
+        )
+        session.announced_children.add(child_id)
+        await self.client.session_update(session_id=session.id, update=update)
+        session.last_update_at = time.monotonic()
 
     async def _send_retrying(self, session: AcpSession, event: TurnRetrying) -> None:
         notification = SessionRetryingNotification(
@@ -1342,6 +1901,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
     async def prompt(
         self, session_id: str, prompt: list[ContentBlock], **kwargs: Any
     ) -> PromptResponse:
+        self._reject_announced_child(session_id)
         session = self._get_session(session_id)
         if session.closing:
             raise SessionNotFoundError(session_id)
@@ -1366,6 +1926,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             raise InvalidRequestError(
                 f"Invalid user display content metadata: {exc}"
             ) from exc
+        if session.has_prompt_suggestions and self._supports_prompt_suggestions():
+            await self._clear_prompt_suggestions(session)
         prompt = self._command_controller.dollar_skill_to_slash(session, prompt)
         content = project_prompt(prompt)
         message_id = str(uuid4())
@@ -1391,12 +1953,18 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                     session.app_server.act,
                     turn_input.text,
                     client_message_id=turn_input.client_message_id,
-                    auto_title=turn_input.auto_title,
+                    auto_title=(
+                        None
+                        if session.explicit_title is not None
+                        else turn_input.auto_title
+                    ),
                     images=turn_input.images,
                     resources=turn_input.resources,
                     user_display_content=turn_input.user_display_content,
                     mention_stats=turn_input.mention_stats,
                 )
+        if session.closing:
+            return PromptResponse(stop_reason="cancelled")
         return await self._run_prompt_turn(
             session,
             start_turn,
@@ -1422,6 +1990,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             return start_turn()
 
         session.start_prompt(cancels_before)
+        session.reset_turn_entity_tracking()
         try:
             started = await self._with_turn_keepalives(
                 session,
@@ -1435,18 +2004,16 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 # closed, so neither a usage update nor a response would get
                 # out — re-raise so shutdown is not held up.
                 raise
+            await self._emit_turn_token_usage(session, usage_at_start)
             self._send_usage_update(session)
             # Turn-level cancel: the client still waits for the prompt request
             # to settle, so the "cancelled" response must be delivered.
-            return PromptResponse(
-                stop_reason="cancelled", usage=self._usage(session, usage_at_start)
-            )
+            return PromptResponse(stop_reason="cancelled")
         except AppServerTurnError as exc:
             if exc.error.code == TurnErrorCode.RESPONSE_TOO_LONG:
+                await self._emit_turn_token_usage(session, usage_at_start)
                 self._send_usage_update(session)
-                return PromptResponse(
-                    stop_reason="max_tokens", usage=self._usage(session, usage_at_start)
-                )
+                return PromptResponse(stop_reason="max_tokens")
             raise await _turn_error_reply(session, exc) from exc
         except Exception as exc:
             if is_retry_command and _is_nothing_to_retry(exc):
@@ -1467,24 +2034,93 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             raise InternalError(str(exc)) from exc
         finally:
             session.end_prompt()
+        await self._emit_turn_token_usage(session, usage_at_start)
         self._send_usage_update(session)
-        if not started:
-            return PromptResponse(
-                stop_reason="cancelled",
-                usage=self._usage(
-                    session, session.app_server.resources.runtime.stats.token_usage
-                ),
-            )
+        if not started or session.closing:
+            return PromptResponse(stop_reason="cancelled")
+        await self._emit_turn_fork_cursor(session)
         turn = next(reversed(session.app_server.state.turns or []), None)
         if (stop_reason := _early_stop_reason(turn)) is not None:
-            return PromptResponse(
-                stop_reason=stop_reason, usage=self._usage(session, usage_at_start)
-            )
+            return PromptResponse(stop_reason=stop_reason)
+        if self._supports_prompt_suggestions():
+            await self._emit_prompt_suggestions(session)
         show_feedback = await self._ask_for_feedback(session)
         return PromptResponse(
             stop_reason="end_turn",
-            usage=self._usage(session, usage_at_start),
             field_meta={"show_feedback_prompt": True} if show_feedback else None,
+        )
+
+    async def _emit_turn_token_usage(
+        self, session: AcpSession, at_start: TokenUsage
+    ) -> None:
+        if not self._supports_token_usage():
+            return
+        usage = self._usage(session, at_start)
+        if usage.total_tokens <= 0:
+            return
+        model_name: str | None = None
+        with suppress(Exception):
+            active_model = session.app_server.resources.config.current.active_model
+            if isinstance(active_model.name, str) and active_model.name:
+                model_name = active_model.name
+        await self.client.session_update(
+            session_id=session.id,
+            update=SessionUpdateTokenUsage(
+                session_update="token_usage", usage=usage, model=model_name
+            ),
+        )
+
+    async def _emit_turn_fork_cursor(self, session: AcpSession) -> None:
+        if not self._supports_cursors() or session.last_turn_entity is None:
+            return
+        user_entry = next(
+            (
+                entry
+                for entry in reversed(session.app_server.history)
+                if isinstance(entry, PublicMessageEntry) and entry.role == "user"
+            ),
+            None,
+        )
+        if user_entry is None:
+            return
+        entity_type, entity_id = session.last_turn_entity
+        cursor_update = build_fork_cursor_update(user_entry.id, entity_type, entity_id)
+        if cursor_update is None:
+            return
+        session.fork_cursors[cursor_update.cursor_id] = user_entry.id
+        await self.client.session_update(session_id=session.id, update=cursor_update)
+
+    async def _clear_prompt_suggestions(self, session: AcpSession) -> None:
+        session.has_prompt_suggestions = False
+        await self.client.session_update(
+            session_id=session.id,
+            update=SessionUpdatePromptSuggestionsUpdate(
+                session_update="prompt_suggestions_update", suggestions=[]
+            ),
+        )
+
+    async def _emit_prompt_suggestions(self, session: AcpSession) -> None:
+        try:
+            suggestion = await asyncio.wait_for(
+                session.app_server.resources.sessions.suggest_prompt(),
+                timeout=_RESET_AT_LOOKUP_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            logger.debug("Prompt suggestion lookup skipped", exc_info=True)
+            return
+        if not isinstance(suggestion, str) or not suggestion.strip():
+            return
+        session.has_prompt_suggestions = True
+        await self.client.session_update(
+            session_id=session.id,
+            update=SessionUpdatePromptSuggestionsUpdate(
+                session_update="prompt_suggestions_update",
+                suggestions=[
+                    PromptSuggestion(
+                        prompt=[TextContentBlock(type="text", text=suggestion.strip())]
+                    )
+                ],
+            ),
         )
 
     async def _run_turn_when_idle(
@@ -1500,7 +2136,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         unexplained_conflicts = 0
         while True:
             other_turn_ran = await session.wait_for_other_turn(backoff=backoff)
-            if session.prompt_cancelled:
+            if session.prompt_cancelled or session.closing:
                 return False
             if session.app_server.turn_active:
                 # The wait gave up on a turn whose end no event will report.
@@ -1508,11 +2144,9 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             if other_turn_ran:
                 unexplained_conflicts = 0
             try:
-                async with aclosing(start_turn()) as events:
-                    async for event in events:
-                        await self._forward_event(
-                            session, event, omit_user_message_id=omit_user_message_id
-                        )
+                completed = await self._stream_turn_events(
+                    session, start_turn, omit_user_message_id=omit_user_message_id
+                )
             except AppServerResponseError as exc:
                 if _is_compaction_conflict(exc):
                     # A /compact, even one whose prompt was cancelled, still runs.
@@ -1527,7 +2161,25 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                     raise TurnAlreadyRunningError from exc
                 backoff = _TURN_CONFLICT_BACKOFF_SECONDS
                 continue
-            return True
+            return completed
+
+    async def _stream_turn_events(
+        self,
+        session: AcpSession,
+        start_turn: Callable[[], AsyncGenerator[AppServerEvent]],
+        *,
+        omit_user_message_id: str | None,
+    ) -> bool:
+        async with aclosing(start_turn()) as events:
+            async for event in events:
+                if session.closing:
+                    with suppress(Exception):
+                        await session.app_server.interrupt()
+                    return False
+                await self._forward_event(
+                    session, event, omit_user_message_id=omit_user_message_id
+                )
+        return True
 
     async def _with_turn_keepalives[T](
         self, session: AcpSession, turn: Coroutine[Any, Any, T]
@@ -1680,6 +2332,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
     @override
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         del kwargs
+        if self._is_announced_child(session_id):
+            return
         session = self._get_session(session_id)
         session.app_server.resources.telemetry.record(
             "vibe.user_cancelled_action", {"action": "interrupt_agent"}
@@ -1692,10 +2346,10 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         self, session_id: str, **kwargs: Any
     ) -> CloseSessionResponse | None:
         del kwargs
-        if not await self._finish_despite_cancel_request(
+        self._reject_announced_child(session_id)
+        await self._finish_despite_cancel_request(
             self._close_session_if_present(session_id)
-        ):
-            raise SessionNotFoundError(session_id)
+        )
         return CloseSessionResponse()
 
     async def _close_session_if_present(self, session_id: str) -> bool:
@@ -1720,6 +2374,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         self, session_id: str, **kwargs: Any
     ) -> DeleteSessionResponse:
         del kwargs
+        self._reject_announced_child(session_id)
         try:
             await self._finish_despite_cancel_request(self._delete_session(session_id))
         except AppServerResponseError as exc:
@@ -1729,6 +2384,187 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             if exc.error.code is not ProtocolErrorCode.NOT_FOUND:
                 raise
         return DeleteSessionResponse()
+
+    @override
+    @_reports_unexpected_errors("session/archive")
+    async def archive_session(
+        self, session_id: str, **kwargs: Any
+    ) -> ArchiveSessionResponse:
+        del kwargs
+        await self._set_session_archived(session_id, archived=True)
+        return ArchiveSessionResponse()
+
+    @override
+    @_reports_unexpected_errors("session/unarchive")
+    async def unarchive_session(
+        self, session_id: str, **kwargs: Any
+    ) -> UnarchiveSessionResponse:
+        del kwargs
+        await self._set_session_archived(session_id, archived=False)
+        return UnarchiveSessionResponse()
+
+    async def _set_session_archived(self, session_id: str, *, archived: bool) -> None:
+        _require_session_id(session_id)
+        self._reject_announced_child(session_id)
+        await self._wait_until_opened(session_id)
+        session = self._find_live_session(session_id)
+        try:
+            if session is not None:
+                await session.app_server.resources.sessions.archive(archived=archived)
+            else:
+                await (await self._host_resources()).archive_session(
+                    session_id, archived=archived
+                )
+        except AppServerResponseError as exc:
+            if exc.error.code is ProtocolErrorCode.NOT_FOUND:
+                raise SessionNotFoundError(session_id) from exc
+            if is_session_busy(exc.error):
+                raise SessionOpenElsewhereError(session_id) from exc
+            raise InvalidRequestError(exc.error.message) from exc
+
+    @override
+    @_reports_unexpected_errors("session/status")
+    async def session_status(
+        self, session_id: str, **kwargs: Any
+    ) -> SessionStatusResponse:
+        del kwargs
+        _require_session_id(session_id)
+        self._reject_announced_child(session_id)
+        await self._wait_until_opened(session_id)
+        if self._find_live_session(session_id) is not None:
+            return SessionStatusResponse(status="open")
+        try:
+            await (await self._host_resources()).read_session(
+                session_id, history_limit=1
+            )
+        except AppServerResponseError as exc:
+            if exc.error.code is ProtocolErrorCode.NOT_FOUND:
+                raise SessionNotFoundError(session_id) from exc
+            if is_session_busy(exc.error):
+                raise SessionOpenElsewhereError(session_id) from exc
+            raise InvalidRequestError(exc.error.message) from exc
+        return SessionStatusResponse(status="saved")
+
+    @override
+    @_reports_unexpected_errors("session/options")
+    async def session_options(
+        self,
+        cwd: str,
+        additional_directories: list[str] | None = None,
+        session_id: str | None = None,
+        **kwargs: Any,
+    ) -> SessionOptionsResponse:
+        del kwargs
+        _require_absolute_path(cwd, "cwd")
+        _validate_additional_directories(additional_directories)
+        if session_id is not None:
+            _require_session_id(session_id)
+            self._reject_announced_child(session_id)
+            await self._wait_until_opened(session_id)
+            if (live := self._find_live_session(session_id)) is not None:
+                modes, _ = self._mode_state(live)
+                return SessionOptionsResponse(
+                    modes=modes, config_options=self._config_options(live)
+                )
+            host = await self._host_resources()
+            try:
+                stored_state = await host.read_session(session_id, history_limit=1)
+            except AppServerResponseError as exc:
+                if exc.error.code is ProtocolErrorCode.NOT_FOUND:
+                    raise SessionNotFoundError(session_id) from exc
+                if is_session_busy(exc.error):
+                    raise SessionOpenElsewhereError(session_id) from exc
+                raise InvalidRequestError(exc.error.message) from exc
+            agents_response = await host.list_agents()
+            try:
+                config_response = await host.read_config(session_id=session_id)
+            except AppServerResponseError:
+                config_response = await host.read_config()
+            active_policy = (
+                stored_state.session.approval_policy
+                or agents_response.active_approval_policy
+            )
+            active_agent = stored_state.session.agent or agents_response.active
+            modes, mode_option = build_mode_state(
+                agents_response.approval_policies, active_policy
+            )
+            agent_option = build_agent_config(agents_response.agents, active_agent)
+            return SessionOptionsResponse(
+                modes=modes,
+                config_options=[
+                    mode_option,
+                    *([agent_option] if agent_option is not None else []),
+                    build_model_config(config_response.config),
+                    make_thinking_response(config_response.config),
+                ],
+            )
+        host = await self._host_resources()
+        agents_response = await host.list_agents()
+        config_response = await host.read_config()
+        modes, mode_option = build_mode_state(
+            agents_response.approval_policies, agents_response.active_approval_policy
+        )
+        agent_option = build_agent_config(
+            agents_response.agents, agents_response.active
+        )
+        return SessionOptionsResponse(
+            modes=modes,
+            config_options=[
+                mode_option,
+                *([agent_option] if agent_option is not None else []),
+                build_model_config(config_response.config),
+                make_thinking_response(config_response.config),
+            ],
+        )
+
+    @override
+    @_reports_unexpected_errors("session/set_title")
+    async def set_session_title(
+        self, session_id: str, title: str, **kwargs: Any
+    ) -> SetSessionTitleResponse:
+        del kwargs
+        _require_session_id(session_id)
+        self._reject_announced_child(session_id)
+        normalized = title.strip()
+        if not normalized:
+            raise InvalidRequestError("Session title must not be empty")
+        await self._wait_until_opened(session_id)
+        session = self._find_live_session(session_id)
+        previous_explicit_title = (
+            session.explicit_title if session is not None else None
+        )
+        if session is not None:
+            session.explicit_title = normalized
+        try:
+            response = (
+                await session.app_server.resources.sessions.rename_with_metadata(
+                    normalized
+                )
+                if session is not None
+                else await (await self._host_resources()).rename_session(
+                    session_id, normalized
+                )
+            )
+        except AppServerResponseError as exc:
+            if session is not None:
+                session.explicit_title = previous_explicit_title
+            if exc.error.code is ProtocolErrorCode.NOT_FOUND:
+                raise SessionNotFoundError(session_id) from exc
+            if is_session_busy(exc.error):
+                raise SessionOpenElsewhereError(session_id) from exc
+            raise InvalidRequestError(exc.error.message) from exc
+        if session is not None:
+            session.explicit_title = response.title
+        if getattr(self, "client", None) is not None:
+            await self.client.session_update(
+                session_id=session.id if session is not None else session_id,
+                update=SessionInfoUpdate(
+                    session_update="session_info_update",
+                    title=response.title,
+                    updated_at=response.updated_at,
+                ),
+            )
+        return SetSessionTitleResponse(title=response.title)
 
     async def close(self) -> None:
         sessions = list(self.sessions.values())
@@ -1759,24 +2595,69 @@ class VibeAcpAgent(UnsupportedAgentMethods):
     @override
     @_reports_unexpected_errors("session/list")
     async def list_sessions(
-        self, cwd: str | None = None, cursor: str | None = None, **kwargs: Any
+        self,
+        cwd: str | None = None,
+        cursor: str | None = None,
+        archived: str | None = None,
+        **kwargs: Any,
     ) -> ListSessionsResponse:
-        del cursor, kwargs
-        saved = await (await self._host_resources()).list_sessions(cwd=cwd)
+        del kwargs
+        if cwd is not None:
+            _require_absolute_path(cwd, "cwd")
+        if archived not in {None, "exclude", "include", "only"}:
+            raise InvalidRequestError(f"Unsupported archived filter: {archived!r}")
+        include_archived = archived in {"include", "only"}
+        host = await self._host_resources()
+        announced_children = self._all_announced_children()
+        collected = []
+        next_cursor = cursor
+        while True:
+            try:
+                page = await host.list_sessions_page(
+                    cwd=cwd, cursor=next_cursor, include_archived=include_archived
+                )
+            except AppServerResponseError as exc:
+                reply = from_app_server_error(exc.error)
+                if not isinstance(reply, InternalError):
+                    raise reply from exc
+                if exc.error.code is ProtocolErrorCode.INVALID_PARAMS:
+                    raise InvalidRequestError(exc.error.message) from exc
+                raise
+            items = [
+                item
+                for item in page.items
+                if item.id not in announced_children
+                and (archived != "only" or item.archived_at is not None)
+                and (archived not in {None, "exclude"} or item.archived_at is None)
+            ]
+            collected.extend(items)
+            next_cursor = page.next_cursor
+            if archived != "only" or collected or next_cursor is None:
+                break
         return ListSessionsResponse(
             sessions=[
                 SessionInfo(
                     session_id=item.id,
                     cwd=item.cwd or "",
+                    additional_directories=(
+                        [
+                            root
+                            for root in item.workspace_roots
+                            if Path(root).is_absolute()
+                        ]
+                        or None
+                    ),
                     # No LLM title yet: fall back to the first-message preview so
                     # the list stays readable instead of showing "untitled".
                     title=item.title or item.preview,
                     updated_at=datetime.fromtimestamp(
                         item.updated_at / 1000, UTC
                     ).isoformat(),
+                    archived=item.archived_at is not None,
                 )
-                for item in saved
-            ]
+                for item in collected
+            ],
+            next_cursor=next_cursor,
         )
 
     @override
@@ -1785,9 +2666,12 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         self, session_id: str, mode_id: str, **kwargs: Any
     ) -> SetSessionModeResponse | None:
         del kwargs
+        self._reject_announced_child(session_id)
         session = self._get_session(session_id)
         if not self._is_primary_mode(session, mode_id):
-            return None
+            if mode_id == "plan":
+                return None
+            raise InvalidRequestError(f"Unsupported session mode: {mode_id!r}")
         await session.app_server.resources.agents.switch_policy(mode_id)
         return SetSessionModeResponse()
 
@@ -1797,43 +2681,21 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         self, config_id: str, session_id: str, value: str | bool, **kwargs: Any
     ) -> SetSessionConfigOptionResponse:
         del kwargs
+        self._reject_announced_child(session_id)
         session = self._get_session(session_id)
         try:
-            match config_id, value:
-                case "mode", str(mode) if self._is_primary_mode(session, mode):
-                    await session.app_server.resources.agents.switch_policy(mode)
-                case "agent", str(agent) if self._is_primary_agent(session, agent):
-                    await session.app_server.resources.agents.switch(agent)
-                case "model", str(model) if model.strip():
-                    # The app-server resolves the name, a catalog alias included,
-                    # and refuses a model it does not offer.
-                    # Session-only: the saved default and other sessions keep theirs.
-                    await session.app_server.resources.config.write_model(
-                        model_alias=model, session_only=True
-                    )
-                case "thinking", str(level) if level.strip():
-                    await session.app_server.resources.config.set_thinking(
-                        level, session_only=True
-                    )
-                case "max_turns", str(raw):
-                    await session.app_server.resources.sessions.update_settings(
-                        max_turns=int(raw)
-                    )
-                case "max_tokens", str(raw):
-                    await session.app_server.resources.sessions.update_settings(
-                        max_tokens=int(raw)
-                    )
-                case _:
-                    raise InvalidRequestError(
-                        f"Unsupported config option {config_id}={value!r}"
-                    )
+            if not isinstance(value, str):
+                raise InvalidRequestError(
+                    f"Unsupported config option {config_id}={value!r}"
+                )
+            await self._apply_select_config_option(session, config_id, value)
         except ValueError as exc:
             raise InvalidRequestError(str(exc)) from exc
         except AppServerResponseError as exc:
             raise InvalidRequestError(exc.error.message) from exc
-        return SetSessionConfigOptionResponse(
-            config_options=self._config_options(session)
-        )
+        options = self._config_options(session)
+        session.record_config_options(_config_options_snapshot(options))
+        return SetSessionConfigOptionResponse(config_options=options)
 
     @override
     @_reports_unexpected_errors("session/fork")
@@ -1841,39 +2703,100 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         self,
         session_id: str,
         cwd: str,
+        cursor_id: str | None = None,
         additional_directories: list[str] | None = None,
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[_InitialConfigOption] | None = None,
         **kwargs: Any,
     ) -> ForkSessionResponse:
+        _require_session_id(session_id)
+        self._reject_announced_child(session_id)
+        parsed_cwd = _require_absolute_path(cwd, "cwd")
+        extra_dirs = _validate_additional_directories(additional_directories)
+        instructions, override_prompt = _parse_system_prompt(system_prompt)
+        initial_options = _validate_initial_config_options(config_options)
         return await self._finish_despite_cancel_request(
             self._fork_session(
-                session_id, cwd, additional_directories, mcp_servers, kwargs
+                session_id,
+                parsed_cwd,
+                cursor_id=cursor_id,
+                additional_directories=extra_dirs,
+                mcp_servers=mcp_servers,
+                instructions=instructions,
+                system_prompt=override_prompt,
+                initial_config_options=initial_options,
+                kwargs=kwargs,
             )
         )
+
+    async def _resolve_fork_entry_id(
+        self,
+        session_id: str,
+        source: AcpSession | None,
+        cursor_id: str | None,
+        kwargs: dict[str, Any],
+    ) -> str | None:
+        if cursor_id is not None:
+            if source is not None and cursor_id in source.fork_cursors:
+                return source.fork_cursors[cursor_id]
+            if cursor_id.startswith("turn:"):
+                candidate = cursor_id.removeprefix("turn:")
+                if source is not None:
+                    if any(
+                        isinstance(entry, PublicMessageEntry)
+                        and entry.role == "user"
+                        and entry.id == candidate
+                        for entry in source.app_server.history
+                    ):
+                        return candidate
+                else:
+                    host = await self._host_resources()
+                    stored = await host.read_session(session_id, history_limit=500)
+                    if any(
+                        isinstance(entry, PublicMessageEntry)
+                        and entry.role == "user"
+                        and entry.id == candidate
+                        for entry in (stored.history or [])
+                    ):
+                        return candidate
+            raise InvalidRequestError(f"Unknown or unsupported cursorId: {cursor_id!r}")
+        params = ForkSessionParams.model_validate(kwargs)
+        return params.message_id
 
     async def _fork_session(
         self,
         session_id: str,
-        cwd: str,
-        additional_directories: list[str] | None,
+        parsed_cwd: Path,
+        *,
+        cursor_id: str | None,
+        additional_directories: list[str],
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None,
+        instructions: str,
+        system_prompt: str | None,
+        initial_config_options: list[_InitialConfigOption],
         kwargs: dict[str, Any],
     ) -> ForkSessionResponse:
         await self._wait_until_opened(session_id)
         source = self._find_live_session(session_id)
         try:
-            params = ForkSessionParams.model_validate(kwargs)
-            if source is not None:
-                fork = await source.app_server.resources.sessions.fork(
-                    params.message_id, attach=False
-                )
-            else:
+            if source is None:
                 # The read answers not found for an unknown id; the fork does not.
                 host = await self._host_resources()
                 await host.read_session(session_id, history_limit=1)
-                fork = await host.fork_session(session_id, entry_id=params.message_id)
+                entry_id = await self._resolve_fork_entry_id(
+                    session_id, None, cursor_id, kwargs
+                )
+                fork = await host.fork_session(session_id, entry_id=entry_id)
+            else:
+                entry_id = await self._resolve_fork_entry_id(
+                    session_id, source, cursor_id, kwargs
+                )
+                fork = await source.app_server.resources.sessions.fork(
+                    entry_id, attach=False
+                )
         except ValidationError as exc:
             raise InvalidRequestError(f"Invalid fork parameters: {exc}") from exc
         except AppServerResponseError as exc:
@@ -1883,16 +2806,22 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 raise SessionOpenElsewhereError(session_id) from exc
             raise InvalidRequestError(exc.error.message) from exc
         child = await self._create_session(
-            Path(cwd),
+            parsed_cwd,
             ResumeSessionIntent(fork.state.session.id),
             acp_session_id=fork.state.session.id,
             workspace_roots=additional_directories,
             mcp_servers=mcp_servers,
+            instructions=instructions,
+            system_prompt=system_prompt,
+            initial_config_options=initial_config_options,
         )
         modes, _ = self._mode_state(child)
+        options = self._config_options(child)
+        child.record_config_options(_config_options_snapshot(options))
+        child.initializing = False
         self._send_usage_update(child)
         return ForkSessionResponse(
-            session_id=child.id, modes=modes, config_options=self._config_options(child)
+            session_id=child.id, modes=modes, config_options=options
         )
 
     @override
@@ -1904,39 +2833,71 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         additional_directories: list[str] | None = None,
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None = None,
+        system_prompt: SystemPrompt | None = None,
+        config_options: list[_InitialConfigOption] | None = None,
         **kwargs: Any,
     ) -> ResumeSessionResponse:
         del kwargs
+        _require_session_id(session_id)
+        self._reject_announced_child(session_id)
+        parsed_cwd = _require_absolute_path(cwd, "cwd")
+        extra_dirs = _validate_additional_directories(additional_directories)
+        instructions, override_prompt = _parse_system_prompt(system_prompt)
+        initial_options = _validate_initial_config_options(config_options)
         return await self._finish_despite_cancel_request(
-            self._resume_session(session_id, cwd, additional_directories, mcp_servers)
+            self._resume_session(
+                session_id,
+                parsed_cwd,
+                cwd,
+                extra_dirs,
+                mcp_servers,
+                instructions=instructions,
+                system_prompt=override_prompt,
+                initial_config_options=initial_options,
+            )
         )
 
     async def _resume_session(
         self,
         session_id: str,
-        cwd: str,
-        additional_directories: list[str] | None,
+        parsed_cwd: Path,
+        raw_cwd: str,
+        additional_directories: list[str],
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None,
+        *,
+        instructions: str,
+        system_prompt: str | None,
+        initial_config_options: list[_InitialConfigOption],
     ) -> ResumeSessionResponse:
-        _require_session_id(session_id)
         await self._wait_until_opened(session_id)
         if session_id not in self.sessions:
             session = await self._create_session(
-                Path(cwd),
+                parsed_cwd,
                 ResumeSessionIntent(session_id),
                 acp_session_id=session_id,
                 workspace_roots=additional_directories,
                 mcp_servers=mcp_servers,
+                instructions=instructions,
+                system_prompt=system_prompt,
+                initial_config_options=initial_config_options,
             )
         else:
             session = self._get_session(session_id)
-        self._send_usage_update(session)
+            if initial_config_options:
+                session.initializing = True
+                await self._apply_initial_config_options(
+                    session, initial_config_options
+                )
         modes, _ = self._mode_state(session)
+        options = self._config_options(session)
+        session.record_config_options(_config_options_snapshot(options))
+        session.initializing = False
+        self._send_usage_update(session)
         return ResumeSessionResponse(
             modes=modes,
-            config_options=self._config_options(session),
-            field_meta=await self._trust_meta(session, cwd),
+            config_options=options,
+            field_meta=await self._trust_meta(session, raw_cwd),
         )
 
     @override
@@ -1944,7 +2905,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         with _handler_errors(f"_{method}"):
             return await self._handle_ext_method(method, params)
 
-    async def _handle_ext_method(self, method: str, params: dict) -> dict:  # noqa: PLR0912
+    async def _handle_ext_method(self, method: str, params: dict) -> dict:
         match method:
             case "auth/status":
                 report = await self._auth.status_report()
@@ -1958,42 +2919,12 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 }
             case "auth/signOut":
                 await self._auth.sign_out()
+                await self._emit_auth_status_update_if_changed()
                 result = {}
             case "config/schema":
                 result = await self._config_schema()
             case "session/set_title":
-                try:
-                    request = SessionSetTitleRequest.model_validate(params)
-                except ValidationError as exc:
-                    raise InvalidRequestError(
-                        f"Invalid ACP session title request: {exc}"
-                    ) from exc
-                session = self._find_live_session(request.session_id)
-                try:
-                    response = (
-                        await session.app_server.resources.sessions.rename_with_metadata(
-                            request.title
-                        )
-                        if session is not None
-                        else await (await self._host_resources()).rename_session(
-                            request.session_id, request.title
-                        )
-                    )
-                except AppServerResponseError as exc:
-                    if exc.error.code is ProtocolErrorCode.NOT_FOUND:
-                        raise SessionNotFoundError(request.session_id) from exc
-                    raise InvalidRequestError(exc.error.message) from exc
-                await self.client.session_update(
-                    session_id=session.id
-                    if session is not None
-                    else request.session_id,
-                    update=SessionInfoUpdate(
-                        session_update="session_info_update",
-                        title=response.title,
-                        updated_at=response.updated_at,
-                    ),
-                )
-                result = {}
+                result = await self._set_title_extension(params)
             case _ if method.startswith("loops/"):
                 result = await self._loops_extension(method, params)
             case "session/delete":
@@ -2029,6 +2960,47 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             case _:
                 raise NotImplementedMethodError(method)
         return result
+
+    async def _set_title_extension(self, params: dict) -> dict:
+        try:
+            request = SessionSetTitleRequest.model_validate(params)
+        except ValidationError as exc:
+            raise InvalidRequestError(
+                f"Invalid ACP session title request: {exc}"
+            ) from exc
+        session = self._find_live_session(request.session_id)
+        previous_explicit_title = (
+            session.explicit_title if session is not None else None
+        )
+        if session is not None:
+            session.explicit_title = request.title
+        try:
+            response = (
+                await session.app_server.resources.sessions.rename_with_metadata(
+                    request.title
+                )
+                if session is not None
+                else await (await self._host_resources()).rename_session(
+                    request.session_id, request.title
+                )
+            )
+        except AppServerResponseError as exc:
+            if session is not None:
+                session.explicit_title = previous_explicit_title
+            if exc.error.code is ProtocolErrorCode.NOT_FOUND:
+                raise SessionNotFoundError(request.session_id) from exc
+            raise InvalidRequestError(exc.error.message) from exc
+        if session is not None:
+            session.explicit_title = response.title
+        await self.client.session_update(
+            session_id=session.id if session is not None else request.session_id,
+            update=SessionInfoUpdate(
+                session_update="session_info_update",
+                title=response.title,
+                updated_at=response.updated_at,
+            ),
+        )
+        return {}
 
     async def _voice_extension(self, method: str, params: dict) -> dict:
         # Voice runs on the app server now: the session's voice resource owns
@@ -2537,11 +3509,13 @@ class VibeAcpAgent(UnsupportedAgentMethods):
 
     def _usage(self, session: AcpSession, at_start: TokenUsage) -> Usage:
         usage = session.app_server.resources.runtime.stats.token_usage
+        input_tokens = max(0, usage.input_tokens - at_start.input_tokens)
+        output_tokens = max(0, usage.output_tokens - at_start.output_tokens)
         cached = max(0, usage.cached_input_tokens - at_start.cached_input_tokens)
         return Usage(
-            input_tokens=max(0, usage.input_tokens - at_start.input_tokens),
-            output_tokens=max(0, usage.output_tokens - at_start.output_tokens),
-            total_tokens=max(0, usage.total_tokens - at_start.total_tokens),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=input_tokens + output_tokens,
             cached_read_tokens=cached or None,
         )
 
@@ -2556,6 +3530,19 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                 if stats.session_cost > 0
                 else None
             )
+            prompt_tokens = max(0, stats.session_prompt_tokens)
+            completion_tokens = max(0, stats.session_completion_tokens)
+            cached_tokens = max(0, stats.session_cached_tokens)
+            cumulative_usage = (
+                CumulativeUsage(
+                    total_tokens=prompt_tokens + completion_tokens,
+                    input_tokens=prompt_tokens,
+                    output_tokens=completion_tokens,
+                    cached_read_tokens=cached_tokens or None,
+                )
+                if prompt_tokens + completion_tokens > 0
+                else None
+            )
             await self.client.session_update(
                 session_id=session.id,
                 update=UsageUpdate(
@@ -2563,17 +3550,16 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                     used=stats.context_tokens,
                     size=runtime.context_window,
                     cost=cost,
-                    **{
-                        "_meta": {
-                            "steps": stats.steps,
-                            "promptTokens": stats.session_prompt_tokens,
-                            "completionTokens": stats.session_completion_tokens,
-                            "cachedTokens": stats.session_cached_tokens,
-                            "totalTokens": stats.session_total_llm_tokens,
-                            "tokensPerSecond": stats.tokens_per_second,
-                            "lastTurnDuration": stats.last_turn_duration,
-                            "lastTurnTotalTokens": stats.last_turn_total_tokens,
-                        }
+                    cumulative_usage=cumulative_usage,
+                    field_meta={
+                        "steps": stats.steps,
+                        "promptTokens": stats.session_prompt_tokens,
+                        "completionTokens": stats.session_completion_tokens,
+                        "cachedTokens": stats.session_cached_tokens,
+                        "totalTokens": stats.session_total_llm_tokens,
+                        "tokensPerSecond": stats.tokens_per_second,
+                        "lastTurnDuration": stats.last_turn_duration,
+                        "lastTurnTotalTokens": stats.last_turn_total_tokens,
                     },
                 ),
             )
@@ -2585,14 +3571,22 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         await self._command_controller.send_commands(session)
 
     def _spawn_config_options(self, session: AcpSession) -> None:
+        if session.initializing:
+            return
         session.spawn(self._send_config_options(session))
 
     async def _send_config_options(self, session: AcpSession) -> None:
+        if session.initializing:
+            return
+        options = self._config_options(session)
+        snapshot = _config_options_snapshot(options)
+        if session.last_reported_config_options == snapshot:
+            return
+        session.record_config_options(snapshot)
         await self.client.session_update(
             session_id=session.id,
             update=ConfigOptionUpdate(
-                session_update="config_option_update",
-                config_options=self._config_options(session),
+                session_update="config_option_update", config_options=options
             ),
         )
 
@@ -2610,6 +3604,74 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             ),
             None,
         )
+
+
+_INITIAL_CONFIG_METHODS = frozenset({
+    "session/new",
+    "session/load",
+    "session/resume",
+    "session/fork",
+})
+
+
+def _validate_raw_initial_config_options(method: str, params: Any) -> None:
+    if method not in _INITIAL_CONFIG_METHODS or not isinstance(params, Mapping):
+        return
+    raw_options = params.get("configOptions")
+    if not isinstance(raw_options, list):
+        return
+    for entry in raw_options:
+        if (
+            isinstance(entry, Mapping)
+            and entry.get("type") == "boolean"
+            and not isinstance(entry.get("value"), bool)
+        ):
+            raise InvalidRequestError(
+                "Boolean initial configOption requires a boolean value"
+            )
+
+
+class _ValidatingAgentProtocolRouter(AgentProtocolRouter):
+    @override
+    def _connect(
+        self,
+        input_stream: Any,
+        output_stream: Any = None,
+        *,
+        listening: bool = True,
+        **connection_kwargs: Any,
+    ) -> AgentProtocolConnection:
+        protocol_conn = super()._connect(
+            input_stream, output_stream, listening=listening, **connection_kwargs
+        )
+        raw_conn = getattr(protocol_conn, "_connection", None)
+        inner_handler = getattr(raw_conn, "_handler", None)
+        if raw_conn is not None and callable(inner_handler):
+            typed_handler = cast(
+                Callable[[str, Any | None, bool], Awaitable[Any]], inner_handler
+            )
+
+            async def validating_handler(
+                method: str, params: Any | None, is_notification: bool
+            ) -> Any:
+                if not is_notification:
+                    _validate_raw_initial_config_options(method, params)
+                return await typed_handler(method, params, is_notification)
+
+            raw_conn._handler = validating_handler
+        return protocol_conn
+
+
+async def run_agent(
+    *,
+    agent: VibeAcpAgent,
+    use_unstable_protocol: bool = False,
+    observers: list[Any] | None = None,
+) -> None:
+    router = _ValidatingAgentProtocolRouter(
+        v1=lambda _conn: agent, use_unstable_protocol=use_unstable_protocol
+    )
+    await router.run(observers=observers)
 
 
 async def _serve_acp_agent(agent: VibeAcpAgent) -> None:
