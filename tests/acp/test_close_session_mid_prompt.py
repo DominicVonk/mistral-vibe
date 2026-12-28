@@ -16,7 +16,7 @@ import respx
 from tests.constants import CHAT_COMPLETIONS_PATH, MISTRAL_BASE_URL
 from tests.stubs.mistral_responses import mistral_sse_payload
 from vibe.acp.agent import VibeAcpAgent
-from vibe.acp.exceptions import TURN_ALREADY_RUNNING
+from vibe.acp.exceptions import RESOURCE_NOT_FOUND, TURN_ALREADY_RUNNING
 from vibe.app_server.local import LocalHarnessHost, LocalHarnessOptions
 from vibe.app_server.session import AppServerSession
 
@@ -173,7 +173,8 @@ async def test_a_prompt_racing_the_close_answers_session_not_found_without_repor
     response = await asyncio.wait_for(prompt, timeout=10)
 
     assert "error" not in await asyncio.wait_for(close, timeout=10)
-    assert response["error"]["code"] == -32602
+    assert response["error"]["code"] == RESOURCE_NOT_FOUND
+    assert response["error"]["data"] == {"sessionId": session_id}
     assert sentry_events == []
 
 

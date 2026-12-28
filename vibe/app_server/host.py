@@ -18,6 +18,8 @@ from vibe.app_server.models import (
     WorkspaceTrustDecision,
 )
 from vibe.app_server.protocol import (
+    AgentsListParams,
+    AgentsListResponse,
     ClientCapabilities,
     ClientInfo,
     ConfigReadParams,
@@ -27,6 +29,8 @@ from vibe.app_server.protocol import (
     ConnectionEnvironment,
     EmptyResponse,
     PageRequest,
+    SessionArchiveParams,
+    SessionArchiveResponse,
     SessionDeleteParams,
     SessionForkParams,
     SessionForkResponse,
@@ -150,17 +154,34 @@ class AppServerHost:
         self._transferred = True
         return session
 
+    async def list_sessions_page(
+        self,
+        *,
+        cwd: str | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+        include_archived: bool = False,
+    ) -> SessionListResponse:
+        self._require_host()
+        params = (
+            SessionListParams(
+                cwd=cwd, cursor=cursor, limit=limit, include_archived=include_archived
+            )
+            if limit is not None
+            else SessionListParams(
+                cwd=cwd, cursor=cursor, include_archived=include_archived
+            )
+        )
+        return validate_wire(
+            SessionListResponse, await self._client.request("session/list", params)
+        )
+
     async def list_sessions(self, cwd: str | None = None) -> list[PublicSession]:
         self._require_host()
         cursor: str | None = None
         sessions: list[PublicSession] = []
         while True:
-            response = validate_wire(
-                SessionListResponse,
-                await self._client.request(
-                    "session/list", SessionListParams(cwd=cwd, cursor=cursor)
-                ),
-            )
+            response = await self.list_sessions_page(cwd=cwd, cursor=cursor)
             sessions.extend(response.items)
             if response.next_cursor is None:
                 break
@@ -219,6 +240,25 @@ class AppServerHost:
             ),
         )
 
+    async def archive_session(
+        self, session_id: str, *, archived: bool
+    ) -> SessionArchiveResponse:
+        self._require_host()
+        return validate_wire(
+            SessionArchiveResponse,
+            await self._client.request(
+                "session/archive",
+                SessionArchiveParams(session_id=session_id, archived=archived),
+            ),
+        )
+
+    async def list_agents(self) -> AgentsListResponse:
+        self._require_host()
+        return validate_wire(
+            AgentsListResponse,
+            await self._client.request("agents/list", AgentsListParams()),
+        )
+
     async def rename_session(
         self, session_id: str, title: str
     ) -> SessionTitleUpdateResponse:
@@ -252,11 +292,13 @@ class AppServerHost:
             await self._client.request("config/schema", ConfigSchemaReadParams()),
         )
 
-    async def read_config(self) -> ConfigReadResponse:
+    async def read_config(self, *, session_id: str | None = None) -> ConfigReadResponse:
         self._require_host()
         return validate_wire(
             ConfigReadResponse,
-            await self._client.request("config/read", ConfigReadParams()),
+            await self._client.request(
+                "config/read", ConfigReadParams(session_id=session_id)
+            ),
         )
 
     async def trust_status(

@@ -122,6 +122,7 @@ async def test_sub_agent_permission_request_names_the_tool_and_its_input() -> No
         ToolCallUpdate(
             tool_call_id="effect-7",
             title="bash: git push -f",
+            name="bash",
             kind="execute",
             raw_input={"command": "git push -f"},
             field_meta={"tool_name": "bash", "effect_kind": "shell"},

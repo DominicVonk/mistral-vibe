@@ -32,6 +32,15 @@ class AcpSession:
         self.cwd = cwd
         self.commands = commands
         self.last_update_at = time.monotonic()
+        self.initializing = False
+        self.last_reported_config_options: list[dict[str, Any]] | None = None
+        self.fork_cursors: dict[str, str] = {}
+        self.reported_entities: set[tuple[str, str]] = set()
+        self.last_turn_entity: tuple[str, str] | None = None
+        self.has_prompt_suggestions = False
+        self.announced_children: set[str] = set()
+        self.announced_child_snapshots: dict[str, dict[str, Any]] = {}
+        self.explicit_title: str | None = None
         self._accepting_tasks = True
         self.closing = False
         self._closed = False
@@ -56,6 +65,23 @@ class AcpSession:
 
     def end_prompt(self) -> None:
         self._prompt_in_flight = False
+
+    def reset_turn_entity_tracking(self) -> None:
+        self.last_turn_entity = None
+
+    def reset_replay_tracking(self) -> None:
+        self.reported_entities.clear()
+        self.last_turn_entity = None
+        self.fork_cursors.clear()
+
+    def record_emitted_entity(self, entity: tuple[str, str] | None) -> None:
+        if entity is None or entity in self.reported_entities:
+            return
+        self.reported_entities.add(entity)
+        self.last_turn_entity = entity
+
+    def record_config_options(self, snapshot: list[dict[str, Any]]) -> None:
+        self.last_reported_config_options = snapshot
 
     def unsolicited_event_arrived(self) -> None:
         self._session_changed.set()
